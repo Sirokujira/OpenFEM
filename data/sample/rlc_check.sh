@@ -4776,6 +4776,38 @@ for c in "box_hex6 6" "box_hex7 7" "box_prism6 6"; do
 		echo "  order-$2 edge self test (edge_test on $1) : $np of 2 identities passed -> NG" >&2; status=1
 	fi
 done
+#   (f) 6 次 / 7 次の種別混在 (四面体 + 六面体 + 角柱、gmsh_bar_mix.py <out> p 1e-3 tri) : 四面体の 6 次以上の節点の表が
+#       種別によらず用意されること。六面体・角柱のある格子では elem_finish が途中で return して表が 0 のままになり、正しい四面体を
+#       「裏返り」として弾いていた (5 次以下は静的な表、六面体 + 角柱は四面体の表を使わないので素通りした)。体積と線形場の恒等式、
+#       A は 6 次が 5 次の 10 倍よく厳密解に 1e-6 (実測 −2.6e-6 → +1.0e-7、手元で 7 次は −3.1e-10)
+cp "$SRC/bar_mix_tri5c.msh" "$SRC/bar_mix_tri6c.msh" "$SRC/bar_mix_tri7c.msh" "$WORK/"
+for o in 6 7; do
+	grep -v '^#' "$SRC/bar_eddy.ofe" | awk -v m="bar_mix_tri${o}c.msh" '/^mesh/{print "mesh = " m; next} /^analysis/{print "analysis = P"; next} {print}' > "$WORK/h67p.ofe"
+	rm -f "$WORK/ofe.log"
+	(cd "$WORK" && "$OFE" -n 2 h67p.ofe > /dev/null 2>&1) || true
+	res=$(awk '/^  volume = /{ v = $3 } /linear field : phi/{ e = $NF } /normal end/{ n = 1 }
+		END { d = v / 5e-10 - 1; if (d < 0) d = -d; ok = n && (v != "") && (e != "") && (d < 1e-9) && (e + 0 < 1e-11)
+		printf "%s (volume %s, linear field %s)", ok ? "OK" : "NG", v, e }' "$WORK/ofe.log" 2> /dev/null || echo "NG (no log)")
+	echo "  mixed tet + hex + prism, order $o (analysis P) : volume and linear field identity : $res"
+	case "$res" in NG*) status=1 ;; esac
+done
+for o in 5 6; do
+	grep -v '^#' "$SRC/bar_eddy.ofe" | awk -v m="bar_mix_tri${o}c.msh" '/^mesh/{print "mesh = " m; next} /^frequency/{print "frequency = 1e5"; next} /^analysis/{print "gauge = 1"; print "direct = 1"} {print}' > "$WORK/h67m.ofe"
+	rm -f "$WORK/rlc.csv"
+	(cd "$WORK" && "$OFE" -n 2 h67m.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1) || true
+	eval "m_$o=\$(awk -F, -v re=\"\$hbre\" '\$1 == \"Rf\" && NF == 2 { f = 1; next } f && \$1 == \"1\" { r = \$2; exit } END { if (r == \"\") { print 1; exit } d = r / re - 1; if (d < 0) d = -d; printf \"%.3e\", d }' \"\$WORK/rlc.csv\" 2> /dev/null || echo 1)"
+done
+res=$(awk -v a="$m_5" -v b="$m_6" 'BEGIN { printf "%s (R : order 5 %.2e, order 6 %.2e)", ((a > 10 * b) && (b < 1e-6)) ? "OK" : "NG", a, b }')
+echo "  A, mixed tet + hex + prism bar, 100 kHz : order 6 beats 5 by 10x and is within 1e-6 of the exact solution : $res"
+case "$res" in NG*) status=1 ;; esac
+#   (g) DC の熱連成の 6 次 / 7 次 (箱、両方の電極がヒートシンク、α = 0) : T_mean = 20 + q t² / (12k)。7 次は厚さの中央に節点が
+#       無いので T_max (節点の最大) は 25 にならない (20 + 5 x 48/49) — T_mean で見る
+cp "$SRC/box_p6.msh" "$SRC/box_p7.msh" "$WORK/"
+for m in box_p6 box_p7 box_hex7 box_prism7; do
+	h2_ofe "$m" 100 'heatsink = 0 20\nheatsink = 1 20'
+	compare "$m : thermal : T_mean = T_s + q t^2 / (12k) [degC]" "$(t3_tm)" 23.3333333333 1e-9
+	th_energy "$m"
+done
 
 # ---- 高次の種別混在 (同じ次数の四面体・六面体・角柱) ----
 #

@@ -576,7 +576,7 @@ static int hexp_order(int nen);
 static int prismp_order(int nen);
 
 static int hp_tables_init(void);
-static int elem_finish(void)
+static int elem_finish_kinds(void)
 {
 	if (hp_tables_init()) return 1;
 	if (node_merge_check()) return 1;
@@ -841,9 +841,18 @@ static int elem_finish(void)
 			}
 		}
 	}
-	if (ho_tables_init(TetOrder)) return 1;
 
 	return 0;
+}
+
+
+// 格子の次数・種別の検査と、6 次以上の節点の表の用意。**表は種別によらず最後に必ず作ること** :
+// elem_finish_kinds は六面体・角柱のある格子では途中で return するので、その中に置くと四面体を含む混在格子の
+// 6 次以上で表が 0 のままになり、正しい四面体を「裏返り」として弾いた (実測)
+static int elem_finish(void)
+{
+	if (elem_finish_kinds()) return 1;
+	return ho_tables_init(TetOrder);
 }
 
 
