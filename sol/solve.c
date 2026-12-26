@@ -368,6 +368,38 @@ static int mt_pcg(const crs_t *A, const double *mv, const int *comp, const doubl
 }
 
 
+// 断面 2 次元のヒステリシスの残差 r = rhs − r_ja(az) − M_eff (az − aold) / Δt を line_search に渡す形。
+// Ms = NULL (電流掃引・渦電流なし) なら最後の項は無い
+typedef struct {
+	int n;
+	const double *rhs;
+	const unsigned char *fix;
+	double *res, *nucell;
+	const crs_t *Ms;
+	const double *mv, *sk, *aold;
+	double *dk, *da, *w;
+	const int *comp;
+	int ncomp;
+	double dt;
+} ja2d_ctx_t;
+
+static double ja2d_resid(void *ctx, const double *x, double *r)
+{
+	ja2d_ctx_t *c = (ja2d_ctx_t *)ctx;
+	assemble_ja(x, c->res, c->nucell);
+	if (c->Ms != NULL) {
+		for (int i = 0; i < c->n; i++) c->da[i] = x[i] - c->aold[i];
+		mt_meff(c->Ms, c->mv, c->comp, c->sk, c->dk, c->ncomp, c->da, c->w);
+	}
+	double s = 0;
+	for (int i = 0; i < c->n; i++) {
+		r[i] = (c->fix[i] ? 0 : ((c->rhs[i] - c->res[i]) - ((c->Ms != NULL) ? (c->w[i] / c->dt) : 0)));
+		s += r[i] * r[i];
+	}
+	return sqrt(s);
+}
+
+
 #define MT_CYCLE 4		// mag_transient : 残差の 2 周期の往復とみなす連続の回数
 
 static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char *fix,
@@ -453,6 +485,8 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 	double *da = (double *)malloc((size_t)n * sizeof(double));
 	double *w = (double *)malloc((size_t)n * sizeof(double));
 	double *abest = (double *)malloc((size_t)n * sizeof(double));
+	double *lsw = (double *)malloc(3 * (size_t)n * sizeof(double));		// 直線探索の作業配列と右辺
+	ja2d_ctx_t ctx = {n, &lsw[2 * (size_t)n], fix, res, nucell, ((nsigc > 0) ? &Ms : NULL), mv, sk, aold, dk, da, w, comp, ncomp, dt};
 	memset(az, 0, (size_t)n * sizeof(double));
 	memset(aold, 0, (size_t)n * sizeof(double));
 
@@ -477,7 +511,10 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 		cur = Curr * mt_wave(t);
 		const double fac = cur / Curr;
 		field_free();
-		int it, conv = 0, nback = 0, ncycle = 0;
+		int it, conv = 0, nback = 0, ncycle = 0, nc2 = 0;
+		long ncoarse = 0;
+		double rh2[2] = {0, 0};
+		for (int i = 0; i < n; i++) lsw[(2 * (size_t)n) + i] = fac * b1[i];
 		double rnorm = 0, rbest = 0, lrel = NlRelax, rprev1 = 0, rprev2 = 0;
 		for (it = 1; it <= NlMaxiter; it++) {
 			assemble_ja(az, res, nucell);
@@ -489,7 +526,20 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				rnorm += r[i] * r[i];
 			}
 			rnorm = sqrt(rnorm) / bref;
-			if (rnorm < NlTol) {
+			// J-A の B の等分割が粗すぎた刻みは、H の刻みの積分 (JaHstep) と直線探索で初めから解き直す (3 次元と同じ)
+			ncoarse += JaCoarse;
+			const int okr = ((rnorm < NlTol) && (JaHfail == 0));
+			const int cyc = (!okr && JaSafeSlope && cycle2(rh2, rnorm, &nc2));
+			if (!JaHstep && ((okr && (JaCoarse > 0)) || (!okr && (((ncoarse > 0) && cyc) || ((it == NlMaxiter) && ja_present()))))) {
+				if (!okr) memcpy(az, aold, (size_t)n * sizeof(double));
+				JaHstep = 1;
+				JaSafeSlope = 0;
+				lrel = NlRelax;
+				rprev1 = rprev2 = 0;
+				nback = ncycle = it = 0;
+				continue;
+			}
+			if (okr) {
 				conv = 1;
 				break;
 			}
@@ -513,7 +563,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				rbest = rnorm;
 				memcpy(abest, az, (size_t)n * sizeof(double));
 			}
-			else if (((rnorm > (10 * rbest)) || (ncycle >= MT_CYCLE)) && (nback < 30)) {
+			else if (!JaHstep && ((rnorm > (10 * rbest)) || (ncycle >= MT_CYCLE)) && (nback < 30)) {
 				memcpy(az, abest, (size_t)n * sizeof(double));
 				if (!JaSafeSlope) JaSafeSlope = 1;
 				else lrel /= 2;
@@ -540,13 +590,18 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				ierr = 1;
 				break;
 			}
-			for (int i = 0; i < n; i++) az[i] += lrel * del[i];
+			const double lam1 = (JaHstep ? line_search(&ctx, ja2d_resid, n, az, del, r, lsw, &lsw[n]) : 1);
+			for (int i = 0; i < n; i++) az[i] += lam1 * lrel * del[i];
 		}
 		JaSafeSlope = 0;
+		if (JaHstep) JaHcount++;		// 一度切り替えたら以後の刻みも初めから H の刻みで解く
 		if (ierr) break;
 		if (!conv) {
 			fprintf(fp_log, "*** transient : the iteration did not converge at step %d "
 				"(residual = %.3e)\n", step, rnorm);
+			if (JaHfail > 0) {
+				fprintf(fp_log, "*** the J-A model could not follow the B change of this step at %d points : use more steps\n", JaHfail);
+			}
 			ierr = 1;
 			break;
 		}
@@ -654,6 +709,10 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 	if (!ierr) {
 		fprintf(fp_log, "  energy (per unit length) : input = %.12e, magnetic work = %.12e, "
 			"eddy loss = %.12e [J/m]\n", win, wmag, wed);
+		if (JaHcount > 0) {
+			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
+				"jasub = %d)\n", JaHcount, JaSub);
+		}
 		if (cur != 0) {
 			Mmat[0] = lam * Curr / cur;		// 終了時刻の Λ / I
 			HaveM = 1;
@@ -667,7 +726,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 	if (fcsv) fclose(fcsv);
 	crs_free(&Ms);
 	free(sig); free(comp); free(mv); free(sk); free(dk);
-	free(res); free(del); free(r); free(aold); free(da); free(w); free(abest);
+	free(res); free(del); free(r); free(aold); free(da); free(w); free(abest); free(lsw);
 
 	return ierr;
 }
@@ -792,6 +851,10 @@ static int solve_magnetostatic(FILE *fp_log)
 			double *res  = (double *)malloc(n * sizeof(double));
 			double *del  = (double *)malloc(n * sizeof(double));
 			double *rhs2 = (double *)malloc(n * sizeof(double));
+			double *lsw = (double *)malloc(3 * (size_t)n * sizeof(double));	// 直線探索の作業配列と刻みの始めの Az
+			int nonconv = 0;		// 1 : 収束しない点があった (掃引は続け、終わりに戻り値を非 0 にする)
+			double *az0 = &lsw[2 * (size_t)n];
+			ja2d_ctx_t ctx = {n, rhs, fix, res, nucell, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0};
 			memset(az, 0, n * sizeof(double));
 
 			// 残差の正規化に使う基準 (掃引中の最大電流の右辺ノルム)
@@ -884,7 +947,10 @@ static int solve_magnetostatic(FILE *fp_log)
 
 				int it;
 				double rnorm = 0;
-				int converged = 0;
+				int converged = 0, nc2 = 0;
+				long ncoarse = 0;
+				double rh2[2] = {0, 0};
+				memcpy(az0, az, (size_t)n * sizeof(double));
 				for (it = 1; it <= NlMaxiter; it++) {
 					assemble_ja(az, res, nucell);
 					rnorm = 0;
@@ -893,7 +959,17 @@ static int solve_magnetostatic(FILE *fp_log)
 						rnorm += rhs2[i] * rhs2[i];
 					}
 					rnorm = sqrt(rnorm) / bref;
-					if (rnorm < NlTol) {
+					// B の等分割が粗すぎた刻みは H の刻みの積分 (JaHstep) と直線探索で初めから解き直す (mag_transient と同じ)
+					ncoarse += JaCoarse;
+					const int okr = ((rnorm < NlTol) && (JaHfail == 0));
+					const int cyc = (!okr && cycle2(rh2, rnorm, &nc2));
+					if (!JaHstep && ((okr && (JaCoarse > 0)) || (!okr && (((ncoarse > 0) && cyc) || ((it == NlMaxiter) && ja_present()))))) {
+						if (!okr) memcpy(az, az0, (size_t)n * sizeof(double));
+						JaHstep = 1;
+						it = 0;
+						continue;
+					}
+					if (okr) {
 						converged = 1;
 						break;
 					}
@@ -908,13 +984,19 @@ static int solve_magnetostatic(FILE *fp_log)
 						ierr = 1;
 						break;
 					}
+					const double lam1 = (JaHstep ? line_search(&ctx, ja2d_resid, n, az, del, rhs2, lsw, &lsw[n]) : 1);
 					for (int i = 0; i < n; i++) {
-						az[i] += NlRelax * del[i];
+						az[i] += lam1 * NlRelax * del[i];
 					}
 				}
+				if (JaHstep) JaHcount++;		// 一度切り替えたら以後の刻みも初めから H の刻みで解く
 				if (!converged) {
 					fprintf(fp_log, "*** warning : hysteresis iteration did not converge "
 						"(step %d, residual = %.3e)\n", is + 1, rnorm);
+					if (JaHfail > 0) {
+						fprintf(fp_log, "*** the J-A model could not follow the B change of this step at %d points : use more steps\n", JaHfail);
+					}
+					nonconv = 1;
 				}
 
 				// 磁気の仕事 ∫ H・ΔB (台形則、確定前の状態と比べる)。ベクトル J-A は面内 2 成分
@@ -1043,6 +1125,12 @@ static int solve_magnetostatic(FILE *fp_log)
 			const double wlin = scale * ja_linear_energy(az);
 			fprintf(fp_log, "  hysteresis work : terminals = %.12e, magnetic (int H.dB) = %.12e "
 				"(hysteretic %.12e + linear %.12e) [J/m]\n", win, wmag + wlin, wmag, wlin);
+			if (JaHcount > 0) {
+				fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
+					"jasub = %d)\n", JaHcount, JaSub);
+			}
+			if (nonconv) ierr = 1;
+			free(lsw);
 			free(res);
 			free(del);
 			free(rhs2);

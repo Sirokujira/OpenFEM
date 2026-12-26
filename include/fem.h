@@ -99,6 +99,7 @@ typedef struct {
 	int aniso;					// 1 : 軸ごとのパラメータを使う
 	int axset;					// 指定された軸 (bit 0..2)
 	double axp[3][5];
+	double hd;					// H の刻みの積分 (ja_hpath) の今の刻み [A/m]。材料では常に 0
 } ja_t;
 
 // 分散材料の極 (時間因子 e^{jωt}、ε = ε' - jε'')
@@ -436,6 +437,11 @@ EXTERN double Sweep[MAXSWEEP];
 // Jiles-Atherton の状態 (Gauss 点毎、添字 = cell * 8 + g)
 EXTERN double *JaB, *JaH, *JaM;		// 収束済みの |B|, H, M
 EXTERN int JaSafeSlope;			// 1 : dH/dB に両方向の枝の大きい方を返す (固定点の安定化)
+EXTERN int JaHstep;				// 1 : J-A を B の等分割でなく H の変化を抑えた刻みで積分する (1 刻みの ΔB が大きいとき)
+EXTERN int JaCoarse;			// 直前の評価で B の等分割が粗すぎた積分点の数 (JaHstep = 0 のとき)
+EXTERN int JaHfail;				// 直前の評価で H の刻みが上限の歩数で終わらなかった積分点の数 (その解は収束と認めない)
+EXTERN int JaNoTangent;			// 1 : 残差だけが要る (直線探索の途中。JaHstep の差分の傾きを省く)
+EXTERN int JaHcount;			// JaHstep で解き直した刻みの数 (ログ用)
 EXTERN double *JaBn, *JaHn, *JaMn;	// 反復中の |B|, H, M
 EXTERN double *JaD, *JaDn;		// 磁化方向の基準ベクトル (符号付き B を取るため)
 EXTERN int JaSub;				// 1 ステップあたりの部分積分数

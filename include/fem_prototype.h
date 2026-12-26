@@ -194,6 +194,7 @@ void bh_h_dh_pub(const material_t *, int, double, double *, double *);
 double bh_b_of_h(const material_t *, int, double);
 void assemble_newton(crs_t *, const double *, double *);
 void assemble_ja(const double *, double *, double *);
+int ja_present(void);
 void ja_eval(const ja_t *, double, double, double, double, double *, double *, double *);
 void ja_eval_vec(const ja_t *, const double [2], const double [2], const double [2], const double [2], const double [2], double [2], double [2], double [2][2]);
 void ja_eval_vec3(const ja_t *, const double [3], const double [3], const double [3],
@@ -263,6 +264,9 @@ void comline(int, char *[], int *, int *, char *);
 // matutil.c : Anderson 加速 (非線形渦電流の実効磁気抵抗率の反復)
 #define ANDERSON_MAX (8)
 void anderson_step(int64_t, double *, const double *, double *, double *, double *, double *, int, int *, double);
+typedef double (*resid_fn)(void *, const double *, double *);
+int cycle2(double *, double, int *);
+double line_search(void *, resid_fn, int, const double *, const double *, const double *, double *, double *);
 
 // mpiwrap.c (行ブロックの行列ベクトル積・出力)
 void mpi_rows_enable(int);

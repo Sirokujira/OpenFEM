@@ -1216,6 +1216,8 @@ static void ed_ja_close(ed_ja_t *J)
 // x の A から各要素の B を作り、確定済みの状態から H (反復中の状態) と行列の傾きを求める
 static void ed_ja_eval(ed_ja_t *J, const double *x)
 {
+	JaCoarse = 0;
+	JaHfail = 0;
 	const int nj = J->nj;
 	int j;
 #ifdef _OPENMP
@@ -1314,6 +1316,23 @@ static double ed_ja_resid(const ed_ja_t *J, const crs_t *Kl, const double *rhs, 
 }
 
 
+// 直線探索 (line_search) に渡す残差
+typedef struct {
+	ed_ja_t *J;
+	const crs_t *Kl;
+	const double *rhs;
+	const unsigned char *fix;
+	double bref;
+} ed_ja_ctx_t;
+
+static double ed_ja_ls_resid(void *ctx, const double *x, double *r)
+{
+	ed_ja_ctx_t *c = (ed_ja_ctx_t *)ctx;
+	ed_ja_eval(c->J, x);
+	return ed_ja_resid(c->J, c->Kl, c->rhs, c->fix, x, r, c->bref);
+}
+
+
 // 1 刻みの固定点反復。x は前の刻みの解で入り、収束した解で出る。戻り値は反復回数 (失敗は -1)
 static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs, const unsigned char *fix,
 	const double *xd, double *x, double *r, double *del, double *xbest, double bref, int st, FILE *fp_log)
@@ -1323,14 +1342,38 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 	for (int i = 0; i < n; i++) {
 		if (fix[i]) x[i] = xd[i];
 	}
-	int it, conv = 0, nback = 0;
+	int it, conv = 0, nback = 0, ncyc = 0, cyc = 0;
+	long ncoarse = 0;
+	double rh[2] = {0, 0};
+	double *lsw = NULL;		// 直線探索の作業配列 (JaHstep か 2 周期の往復のときだけ確保する)
+	ed_ja_ctx_t ctx = {J, Kl, rhs, fix, bref};
 	double rnorm = 0, rbest = 0, lrel = NlRelax;
 	for (it = 1; it <= NlMaxiter; it++) {
 		ed_ja_eval(J, x);
 		rnorm = ed_ja_resid(J, Kl, rhs, fix, x, r, bref);
-		if (rnorm < NlTol) {
+		// 1 刻みの ΔB が大きくて J-A の B の等分割が粗すぎた (収束しても H が違う / 往復・停滞して収束しない) なら、
+		// 同じ刻みを H の刻みの積分 (JaHstep) で初めから解き直す
+		ncoarse += JaCoarse;
+		const int okr = ((rnorm < NlTol) && (JaHfail == 0));
+		cyc = (cyc || (!okr && JaSafeSlope && cycle2(rh, rnorm, &ncyc)));
+		if (!JaHstep && ((okr && (JaCoarse > 0)) || (!okr && (((ncoarse > 0) && cyc) || ((it == NlMaxiter) && ja_present()))))) {
+			if (!okr) memcpy(x, xbest, (size_t)n * sizeof(double));
+			JaHstep = 1;
+			JaSafeSlope = 0;
+			lrel = NlRelax;
+			nback = ncyc = cyc = it = 0;
+			rh[0] = rh[1] = 0;
+			continue;
+		}
+		if (okr) {
 			conv = 1;
 			break;
+		}
+		// 飽和の膝を 1 刻みで越えると、両方の枝の大きい方の傾きでも 2 つの値を往復して進まない。JaHstep なら初めから、
+		// そうでなければ往復を見つけたときから、更新の長さを直線探索で決める (それまでの反復は変えない)
+		if ((cyc || JaHstep) && (lsw == NULL)) {
+			lsw = (double *)malloc(2 * (size_t)n * sizeof(double));
+			lrel = NlRelax;
 		}
 		// 発散の検出。H(B) は確定済みの状態で枝が切り替わる折れ点を持ち、反転の近くでは固定点が
 		// 2 つの値を往復する (実測: 残差 0.05 と 0.12 の往復が 40 回続いた)。往復は最良の 4 倍程度に
@@ -1341,6 +1384,9 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 		if ((it == 1) || (rnorm < rbest)) {
 			rbest = rnorm;
 			memcpy(xbest, x, (size_t)n * sizeof(double));
+		}
+		else if (lsw != NULL) {
+			// 直線探索に切り替えた後は戻さない (更新の長さを毎回選んでいる)
 		}
 		else if ((!JaSafeSlope || (rnorm > (10 * rbest))) && (nback < 30)) {
 			memcpy(x, xbest, (size_t)n * sizeof(double));
@@ -1379,13 +1425,20 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 		if (li < 0) {
 			fprintf(fp_log, "*** linear solver did not converge (step %d)\n", st);
 			JaSafeSlope = 0;
+			free(lsw);
 			return -1;
 		}
-		for (int i = 0; i < n; i++) x[i] += lrel * del[i];
+		const double lam = ((lsw != NULL) ? line_search(&ctx, ed_ja_ls_resid, n, x, del, r, lsw, &lsw[n]) : 1);
+		for (int i = 0; i < n; i++) x[i] += lam * lrel * del[i];
 	}
+	if (JaHstep) JaHcount++;		// 一度切り替えたら以後の刻みも初めから H の刻みで解く
 	JaSafeSlope = 0;
+	free(lsw);
 	if (!conv) {
 		fprintf(fp_log, "*** transient : the iteration did not converge at step %d (residual = %.3e)\n", st, rnorm);
+		if (JaHfail > 0) {
+			fprintf(fp_log, "*** the J-A model could not follow the B change of this step at %d points : use more steps\n", JaHfail);
+		}
 		return -1;
 	}
 	return it;
@@ -1576,6 +1629,10 @@ int solve_eddy3d_transient(FILE *fp_log)
 	if (hyst && !ierr) {
 		fprintf(fp_log, "  nonlinear (%d tetrahedra) : fixed-point iterations = %ld (%d steps)\n",
 			J.nj, fptotal, TransientSteps);
+		if (JaHcount > 0) {
+			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
+				"jasub = %d)\n", JaHcount, JaSub);
+		}
 	}
 	fprintf(fp_log, "  energy : terminals = %.12e, magnetic work = %.12e, joule = %.12e [J] "
 		"(terminals - magnetic - joule = %.3e)\n", win, wmag, wjou, win - wmag - wjou);

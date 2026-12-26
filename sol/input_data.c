@@ -366,6 +366,7 @@ int input_data(FILE *fp)
 		Material[m].ja.on = 0;
 		Material[m].ja.aniso = 0;
 		Material[m].ja.axset = 0;
+		Material[m].ja.hd = 0;
 		for (int d = 0; d < 3; d++) Material[m].nbh[d] = 0;
 		for (int d = 0; d < 6; d++) {
 			Material[m].eps6[d] = 0;	// 0 : anisoeps 未指定 (最後に epsr で埋める)
@@ -439,6 +440,11 @@ int input_data(FILE *fp)
 	NSweep = 0;
 	NFreqSweep = 0;
 	JaSub = 20;
+	JaHstep = 0;
+	JaCoarse = 0;
+	JaHcount = 0;
+	JaNoTangent = 0;
+	JaHfail = 0;
 	JaVector = 0;
 	NSweep2 = 0;
 	JaProbeOn = 0;
@@ -584,6 +590,7 @@ int input_data(FILE *fp)
 			Material[NMaterial].ja.on = 0;
 			Material[NMaterial].ja.aniso = 0;
 			Material[NMaterial].ja.axset = 0;
+			Material[NMaterial].ja.hd = 0;
 			for (int d = 0; d < 3; d++) Material[NMaterial].nbh[d] = 0;
 			for (int d = 0; d < 6; d++) {
 				Material[NMaterial].eps6[d] = 0;

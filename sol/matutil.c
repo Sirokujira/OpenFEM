@@ -247,3 +247,58 @@ void anderson_step(int64_t n, double *y, const double *f, double *yp, double *fp
 	}
 	(*cnt)++;
 }
+
+
+/*
+固定点反復の 2 周期の往復の検出 : 残差が 2 回前と 5% 以内で同じ回が 4 回続いたら 1 を返す。
+h は直前の 2 回の残差 (0 で初期化)、nc は続いた回数 (0 で初期化)
+*/
+int cycle2(double *h, double r, int *nc)
+{
+	*nc = (((h[1] > 0) && (fabs(r - h[1]) < (0.05 * h[1]))) ? (*nc + 1) : 0);
+	h[1] = h[0];
+	h[0] = r;
+	return (*nc >= 4);
+}
+
+
+/*
+直線探索 : 残差 r(x) (= −∇ のエネルギー) の更新の向き d への成分 g(λ) = d・r(x + λ d) が初期値の 0.3 倍以下になる
+λ ∈ (0, 1] を挟み撃ち (Illinois 法) で探す。H(B) が単調なら g は λ について減るので、折れ点を飛び越えて 2 つの値を
+往復する固定点反復が止まる。行き過ぎていなければ (g(1) ≥ −0.3 g(0)) λ = 1 のまま (解の近くの収束の速さは変わらない)。
+resid(ctx, x, r) は x の残差を r に作る。r0 は r(x)、xw / rw は長さ n の作業配列
+*/
+double line_search(void *ctx, resid_fn resid, int n, const double *x, const double *d, const double *r0,
+	double *xw, double *rw)
+{
+	double g0 = 0;
+	for (int i = 0; i < n; i++) g0 += d[i] * r0[i];
+	if (!(g0 > 0)) return 1;
+	double la = 0, ga = g0, lb = 1, gb = 0, lam = 1;
+	int side = 0;
+	for (int k = 0; k < 12; k++) {
+		for (int i = 0; i < n; i++) xw[i] = x[i] + (lam * d[i]);
+		JaNoTangent = 1;
+		resid(ctx, xw, rw);
+		JaNoTangent = 0;
+		double g = 0;
+		for (int i = 0; i < n; i++) g += d[i] * rw[i];
+		if ((k == 0) && (g >= (-0.3 * g0))) return 1;
+		if (fabs(g) <= (0.3 * g0)) return lam;
+		if (g > 0) {
+			la = lam;
+			ga = g;
+			if (side == 1) gb /= 2;
+			side = 1;
+		}
+		else {
+			lb = lam;
+			gb = g;
+			if (side == -1) ga /= 2;
+			side = -1;
+		}
+		lam = la + ((lb - la) * ga / (ga - gb));
+		if (!(lam > la) || !(lam < lb)) lam = (la + lb) / 2;
+	}
+	return lam;
+}
