@@ -420,6 +420,8 @@ sh data/sample/rlc_check.sh "$PWD/bin/ofe" "$PWD/bin/ofe_post" /tmp/rlc-check
   (`assemble_eddy3d()` は NULL で呼ぶので従来の答えは不変)。100 Hz では DC の熱連成
   (電流 I/√2) と 9 桁一致するのが σ(T) の配線の検査。端子電流を実数にそろえる複素倍率の
   位相は損失に効かない (|s|² だけ) ので、その誤りは検出できない (等価)。
+  高次の交流の発熱も `gauge = 1` + `direct = 1` で解ける (周波数領域と同じ系。setup の検査は `TransientOn && !ThermalOn` で弾く —
+  `transient` は `thermal` と組めば熱の過渡解析なので弾かない)。6 次以上は反復解法が実用にならない。
   **断面 2 次元 (`thermal` + `F`) は `eddy2d_heat_solve` (solve.c)**: 要素ごとの σ(T) を
   `assemble_mass_tri_sig()` に渡し (NULL なら従来の CondSigma)、損失 ½∫σ|V'−jωAz|² を
   組み立てと同じ質量行列の上で積分するので Σf = ½|I|²R が厳密。σ(T) は F の系統

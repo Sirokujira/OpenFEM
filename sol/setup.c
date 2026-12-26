@@ -243,8 +243,8 @@ static int setup_unstruct(void)
 			"(the rational pyramid Nedelec basis is the lowest order)");
 		return 1;
 	}
-	// 2 次の四面体 (10 節点) の A は 2 次の Nedelec 要素 (eddy3d_p2.c) で解く。対応するのは周波数領域の
-	// 線形材料・ゲージなし・場の出力なし・単体の四面体格子だけなので、それ以外は理由を付けて弾く
+	// 2 次の四面体 (10 節点) の A は 2 次の Nedelec 要素 (eddy3d_p2.c) で解く。ゲージ固定と直接解法は周波数領域と
+	// 交流の発熱 (thermal。同じ複素対称の系) だけ : 過渡解析 (A + transient) と E は弾く
 	// (2 次の六面体・角柱の格子も TetOrder = 2 になるので、四面体だけの格子に限る)
 	if ((TetOrder == 2) && ((NHex + NPrism + NPyr) == 0) && (Analysis & (ANALYSIS_A | ANALYSIS_E))) {
 		// B-H 曲線は A の周波数領域 (実効磁気抵抗率法) と過渡解析 (固定点反復)、J-A は A の過渡解析だけ。
@@ -257,8 +257,8 @@ static int setup_unstruct(void)
 		}
 		const char *why = NULL;
 		if (nl) why = "linear materials with analysis E (bh : A, also with thermal; ja : A with transient, no thermal)";
-		else if ((GaugeTree || Direct) && (TransientOn || ThermalOn || (Analysis & ANALYSIS_E)))
-			why = "gauge = 0 and the iterative solver in the time domain / with thermal";
+		else if ((GaugeTree || Direct) && ((TransientOn && !ThermalOn) || (Analysis & ANALYSIS_E)))
+			why = "gauge = 0 and the iterative solver in the time domain";
 		if (why != NULL) {
 			printf("*** analysis A / E on a second-order (10-node) mesh supports %s only\n", why);
 			return 1;
@@ -277,8 +277,8 @@ static int setup_unstruct(void)
 		}
 		const char *why = NULL;
 		if (nl) why = "linear materials with analysis E (bh : A, also with thermal; ja : A with transient, no thermal)";
-		else if ((GaugeTree || Direct) && (TransientOn || ThermalOn || (Analysis & ANALYSIS_E)))
-			why = "gauge = 0 and the iterative solver in the time domain / with thermal / for E";
+		else if ((GaugeTree || Direct) && ((TransientOn && !ThermalOn) || (Analysis & ANALYSIS_E)))
+			why = "gauge = 0 and the iterative solver in the time domain / for E";
 		if (why != NULL) {
 			printf("*** analysis A / E on a mesh of order 3 and up (order-%d Nedelec) supports %s only\n", TetOrder, why);
 			return 1;
@@ -303,9 +303,9 @@ static int setup_unstruct(void)
 				"materials only in the time domain without thermal\n", TetOrder);
 			return 1;
 		}
-		if ((GaugeTree || Direct) && (TransientOn || ThermalOn)) {
+		if ((GaugeTree || Direct) && TransientOn && !ThermalOn) {
 			printf("*** analysis A on a high-order hexahedral mesh (order-%d sub-edge Nedelec) supports gauge = 0 and the "
-				"iterative solver only in the time domain / with thermal\n", TetOrder);
+				"iterative solver only in the time domain\n", TetOrder);
 			return 1;
 		}
 	}
@@ -327,9 +327,9 @@ static int setup_unstruct(void)
 				"materials only in the time domain without thermal\n", TetOrder);
 			return 1;
 		}
-		if ((GaugeTree || Direct) && (TransientOn || ThermalOn)) {
+		if ((GaugeTree || Direct) && TransientOn && !ThermalOn) {
 			printf("*** analysis A on a high-order prism mesh (order-%d Nedelec) supports gauge = 0 and the iterative "
-				"solver only in the time domain / with thermal\n", TetOrder);
+				"solver only in the time domain\n", TetOrder);
 			return 1;
 		}
 	}
@@ -350,9 +350,9 @@ static int setup_unstruct(void)
 				"without thermal\n");
 			return 1;
 		}
-		if ((GaugeTree || Direct) && (TransientOn || ThermalOn)) {
+		if ((GaugeTree || Direct) && TransientOn && !ThermalOn) {
 			printf("*** analysis A on a mixed high-order mesh supports gauge = 0 and the iterative solver only in the time "
-				"domain / with thermal\n");
+				"domain\n");
 			return 1;
 		}
 	}

@@ -5018,6 +5018,44 @@ grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_hex3.msh"; nex
 th_run tach_unc.ofe
 compare "order-3 hexahedra, AC, alpha = 0 : R == the uncoupled order-3 A [ohm]" "$ra0h" \
 	"$(awk '/Z\(1,1\)/ { print $3; exit }' "$WORK/ofe.log")" 1e-6
+# (2e) 高次の交流の発熱の直接解法 (gauge = 1 + direct = 1)。ゲージ固定と分解は周波数領域の A と同じ経路で、Z と損失はゲージに
+#      依らないので反復解法 (gauge = 0) と一致する : 2 次 / 3 次の四面体、3 次の六面体・角柱・混在、熱の過渡解析、B-H の層。
+#      6 次は反復解法では 100 秒でも終わらない (部分辺の基底の悪条件) ので直接解法だけで、α = 0 の R を 1 次元の厳密解と比べる (実測 +1.8e-7)
+cp "$SRC/bar_tet2c.msh" "$SRC/bar_ho3c.msh" "$SRC/bar_hex3.msh" "$SRC/bar_prismy3.msh" "$SRC/bar_mix_hp3.msh" "$SRC/bar_hex6c.msh" \
+	"$SRC/bar_air_ho3c.msh" "$WORK/"
+tacd_run() {	# tacd_run <入力> <0 | 1 (gauge = 1 + direct = 1)>
+	awk -v g="$2" '/^analysis/ && (g > 0) { print "gauge = 1"; print "direct = 1" } {print}' "$WORK/$1" > "$WORK/tacd.ofe"
+	th_run tacd.ofe
+}
+for m in bar_tet2c bar_ho3c bar_hex3 bar_prismy3 bar_mix_hp3; do
+	grep -v '^#' "$SRC/thermal_ac.ofe" | sed "s/^mesh = .*/mesh = $m.msh/" > "$WORK/tacd_in.ofe"
+	tacd_run tacd_in.ofe 0
+	r0=$(th_r); t0=$(th_t)
+	tacd_run tacd_in.ofe 1
+	compare "AC heating, $m : gauge = 1 + direct = 1 == iterative : R [ohm]" "$(th_r)" "$r0" 1e-8
+	compare "AC heating, $m : gauge = 1 + direct = 1 == iterative : T_max [degC]" "$(th_t)" "$t0" 1e-8
+	th_energy "AC heating, $m, direct"
+	# 黙って反復解法に落ちていないこと + ゲージの零空間が残っていないこと (ピボットの桁落ち)
+	res=$(awk '/smallest pivot \/ diagonal/ { v = $NF; n++ } END { printf "%s (%s, %d report)", ((n == 1) && (v + 0 > 1e-6)) ? "OK" : "NG", v, n }' "$WORK/ofe.log")
+	echo "  AC heating, $m : LDL^T was used, smallest pivot / diagonal > 1e-6 : $res"
+	case "$res" in NG*) status=1 ;; esac
+done
+grep -v '^#' "$SRC/thermal_ac.ofe" | awk '/^mesh/{print "mesh = bar_hex3.msh"; next} /^thermal/{print; print "heatcap = 2 3.4e6"; print "transient = 1e-3 5 0.5"; next} {print}' > "$WORK/tacd_in.ofe"
+tacd_run tacd_in.ofe 0
+t0=$(th_t)
+tacd_run tacd_in.ofe 1
+compare "AC heating, bar_hex3, transient (CN) : direct == iterative : T_max(t_end) [degC]" "$(th_t)" "$t0" 1e-8
+th_balance "AC heating, bar_hex3, transient (CN), direct"
+grep -v '^#' "$SRC/bar_air_bh.ofe" | awk '/^mesh/{print "mesh = bar_air_ho3c.msh"; next} /^current/{next} /^analysis/{print "tempco = 2 3.9e-3 20"; print "kthermal = 2 400"; print "heatsink = 0 20"; print "heatsink = 1 20"; print "temperature = 20"; print "thermal = 200"} {print}' > "$WORK/tacd_in.ofe"
+tacd_run tacd_in.ofe 0
+r0=$(th_r); t0=$(th_t)
+tacd_run tacd_in.ofe 1
+compare "AC heating, B-H layer (order-3 tets) : direct == iterative : R [ohm]" "$(th_r)" "$r0" 1e-7
+compare "AC heating, B-H layer (order-3 tets) : direct == iterative : T_max [degC]" "$(th_t)" "$t0" 1e-7
+grep -v '^#' "$SRC/thermal_ac.ofe" | awk '/^mesh/{print "mesh = bar_hex6c.msh"; next} /^tempco/{print "tempco = 2 0 0"; next} {print}' > "$WORK/tacd_in.ofe"
+tacd_run tacd_in.ofe 1
+compare "AC heating, order-6 hexahedra, alpha = 0, direct : R == the 1-D exact solution [ohm]" "$(th_r)" "$(awk -v f=1e5 -f "$SRC/bar_eddy_z.awk" | awk '{print $1}')" 1e-6
+th_energy "AC heating, order-6 hexahedra, direct"
 # (4) 弾くべき入力
 awk '/^frequency/{print "frequencysweep = 1e4 1e5"; next} {print}' "$SRC/thermal_ac.ofe" > "$WORK/tacx_sw.ofe"
 th_reject "AC heating with frequencysweep" tacx_sw.ofe "cannot be combined with frequencysweep"

@@ -1642,7 +1642,7 @@ int eddy3d_p2_heat_solve(FILE *fp_log, const double *sigelem, double cur, double
 		char label[64];
 		sprintf(label, "A%d", it);
 		double qr[MAXPORT], qi[MAXPORT];
-		if (p2_solve_port(fp_log, 1, NULL, label, qr, qi)) return 1;
+		if (p2_solve_port(fp_log, 1, ((Direct && (it <= 1) && (nlit == 1)) ? fp_log : NULL), label, qr, qi)) return 1;
 		ir = qr[1];
 		ii = qi[1];
 		den = (ir * ir) + (ii * ii);
