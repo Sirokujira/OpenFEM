@@ -2813,7 +2813,8 @@ int eddy3d_pr_heat_solve(FILE *fp_log, const double *sigelem, double cur, double
 		char label[64];
 		sprintf(label, "A%d", it);
 		double qr[MAXPORT], qi[MAXPORT];
-		if (pr_solve_port(fp_log, 1, NULL, label, qr, qi)) { ierr = 1; break; }
+		// 直接解法のピボットと残差は最初の 1 回だけログに出す (反復解法の経過は毎回出さない)
+		if (pr_solve_port(fp_log, 1, ((Direct && (it <= 1) && (nlit == 1)) ? fp_log : NULL), label, qr, qi)) { ierr = 1; break; }
 		ir = qr[1];
 		ii = qi[1];
 		den = (ir * ir) + (ii * ii);
@@ -3399,6 +3400,12 @@ int solve_eddy3d_pr_transient(FILE *fp_log)
 	double win = 0, wmag = 0, wjou = 0;
 	long itotal = 0;
 	fprintf(fp_log, "  %6s %13s %13s %13s %6s\n", "step", "t [s]", "V [V]", "I [A]", "iter");
+	// 直接解法 : 線形なら係数行列は全刻みで同じなので、分解は 1 回だけ (非線形は接線が変わるので solver_cg の中で毎回)
+	const int dir1 = (Direct && !hyst);
+	double rmax = 0;
+	chol_t LD;
+	memset(&LD, 0, sizeof(LD));
+	if (dir1 && !ierr && solver_direct_open(&LD, K, fix, fp_log, "a3tr")) ierr = 1;
 	for (int st = 1; (st <= TransientSteps) && !ierr; st++) {
 		const double t = st * dt;
 		const double v = Volt * pr_wave(t);
@@ -3414,7 +3421,14 @@ int solve_eddy3d_pr_transient(FILE *fp_log)
 		int it;
 		if (!hyst) {
 			for (int i = 0; i < n; i++) u[i] = (fix[i] ? 0 : x[i]);
-			it = solver_cg(K, b, u, fix, Solver.maxiter, Solver.nout, Solver.converg, NULL, "a3tr");
+			if (dir1) {
+				const double rel = solver_direct_step(&LD, K, b, u, fix, w1);
+				if (rel > rmax) rmax = rel;
+				it = ((rel < 1e-6) ? 0 : -1);
+			}
+			else {
+				it = solver_cg(K, b, u, fix, Solver.maxiter, Solver.nout, Solver.converg, NULL, "a3tr");
+			}
 			if (it < 0) {
 				fprintf(fp_log, "*** linear solver did not converge (step %d)\n", st);
 				ierr = 1;
@@ -3475,8 +3489,12 @@ int solve_eddy3d_pr_transient(FILE *fp_log)
 			}
 		}
 	}
+	if (dir1 && !ierr) {
+		fprintf(fp_log, "  direct : 1 factorization for %d steps, largest residual = %.3e\n", TransientSteps, rmax);
+	}
+	solver_direct_close(&LD);
 	if (fcsv) fclose(fcsv);
-	if (!ierr && !hyst) fprintf(fp_log, "  CG iterations = %ld (%d steps)\n", itotal, TransientSteps);
+	if (!ierr && !hyst && !dir1) fprintf(fp_log, "  CG iterations = %ld (%d steps)\n", itotal, TransientSteps);
 	if (!ierr && hyst) {
 		fprintf(fp_log, "  nonlinear (%d tetrahedra) : fixed-point iterations = %ld (%d steps)\n",
 			J.nj, itotal, TransientSteps);
