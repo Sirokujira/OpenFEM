@@ -341,10 +341,12 @@ static int64_t skyline_setup(const crs_t *A, const unsigned char *fix, size_t nb
 }
 
 
-static int solver_direct_core(const crs_t *A, const double *b, double *x,
+static int chol_factor(chol_t *F, const crs_t *A,
 	const unsigned char *fix, FILE *fp_log, const char *label)
 {
 	const int n = (int)A->n;
+	double pmin = 1;
+	memset(F, 0, sizeof(chol_t));
 
 	int32_t *perm = NULL, *ip = NULL, *first = NULL;
 	int64_t *sp = NULL;
@@ -388,6 +390,7 @@ static int solver_direct_core(const crs_t *A, const double *b, double *x,
 			L[sp[i] + (j - fi)] = s / L[sp[j] + (j - fj)];
 		}
 		double s = L[sp[i] + (i - fi)];
+		const double aii = s;
 		for (int k = fi; k < i; k++) {
 			const double v = L[sp[i] + (k - fi)];
 			s -= v * v;
@@ -402,8 +405,36 @@ static int solver_direct_core(const crs_t *A, const double *b, double *x,
 			free(L); free(perm); free(ip); free(first); free(sp);
 			return -1;
 		}
+		if ((s / aii) < pmin) pmin = s / aii;
 		L[sp[i] + (i - fi)] = sqrt(s);
 	}
+
+	F->n = n;
+	F->perm = perm;
+	F->ip = ip;
+	F->first = first;
+	F->sp = sp;
+	F->L = L;
+	F->pmin = pmin;
+
+	return 0;
+}
+
+
+void solver_direct_close(chol_t *F)
+{
+	free(F->L); free(F->perm); free(F->ip); free(F->first); free(F->sp);
+	memset(F, 0, sizeof(chol_t));
+}
+
+
+// 分解済みの系を解く (前進・後退代入)
+static void chol_solve(const chol_t *F, const double *b, double *x)
+{
+	const int n = F->n;
+	const int32_t *perm = F->perm, *first = F->first;
+	const int64_t *sp = F->sp;
+	const double *L = F->L;
 
 	// 前進代入 L y = P b
 	double *y = (double *)malloc((size_t)n * sizeof(double));
@@ -423,12 +454,16 @@ static int solver_direct_core(const crs_t *A, const double *b, double *x,
 	for (int i = 0; i < n; i++) x[perm[i]] = y[i];
 
 	free(y);
-	free(L);
-	free(perm);
-	free(ip);
-	free(first);
-	free(sp);
+}
 
+
+static int solver_direct_core(const crs_t *A, const double *b, double *x,
+	const unsigned char *fix, FILE *fp_log, const char *label)
+{
+	chol_t F;
+	if (chol_factor(&F, A, fix, fp_log, label)) return -1;
+	chol_solve(&F, b, x);
+	solver_direct_close(&F);
 	return 0;
 }
 
@@ -687,4 +722,42 @@ int solver_direct_c(const crs_t *K, const crs_t *M, double omega,
 	crs_free(&FK);
 	crs_free(&FM);
 	return ierr;
+}
+
+
+/*
+係数行列が変わらない系 (線形の過渡解析) : 分解を 1 回だけ行い、刻みごとに代入だけで解く。
+ピボットの桁落ちをログに出す (ゲージを固定し忘れると 0 か負になる。複素側と同じ)
+*/
+int solver_direct_open(chol_t *F, const crs_t *A, const unsigned char *fix, FILE *fp_log, const char *label)
+{
+	crs_t G;
+	int ierr;
+	if (crs_gather_full(A, &G)) {
+		ierr = chol_factor(F, &G, fix, fp_log, label);
+		crs_free(&G);
+	}
+	else {
+		ierr = chol_factor(F, A, fix, fp_log, label);
+	}
+	if (!ierr && (fp_log != NULL)) {
+		fprintf(fp_log, "  %-10s direct : smallest pivot / diagonal = %.3e\n", label, F->pmin);
+	}
+	return ierr;
+}
+
+
+// 分解済みの系を解いて真の相対残差 ‖b − A x‖/‖b‖ を返す (w は長さ n の作業配列)
+double solver_direct_step(const chol_t *F, const crs_t *A, const double *b, double *x,
+	const unsigned char *fix, double *w)
+{
+	chol_solve(F, b, x);
+	crs_spmv(A, x, w, fix);
+	double bn = 0, rn = 0;
+	for (int i = 0; i < F->n; i++) {
+		const double e = b[i] - w[i];
+		bn += b[i] * b[i];
+		rn += e * e;
+	}
+	return ((bn > 0) ? sqrt(rn / bn) : 0);
 }

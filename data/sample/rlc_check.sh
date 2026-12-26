@@ -1537,7 +1537,10 @@ else
 		grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^frequency/{next} /^analysis/{print "mpisolve = 2"; print "transient = 2e-4 8"} {print}' > "$WORK/mu_tr.ofe"
 		awk '/^mesh/{print "mesh = bar_ho3.msh"; next} {print}' "$WORK/mu_tr.ofe" > "$WORK/mu_tr3.ofe"
 		awk '/^mesh/{print "mesh = bar_prismx3t.msh"; next} {print}' "$WORK/mu_tr.ofe" > "$WORK/mu_trp.ofe"
-		for c in bar_tet2 bar_ho3 bar_hex3 bar_prismx3t bar_mix_tri3 tr tr3 trp; do
+		# 直接解法の過渡解析 : 分解は行列を全 rank に集めて 1 回だけ (1 次 / 3 次の六面体、gauge = 1 + direct = 1)
+		awk '/^analysis/{print "gauge = 1"; print "direct = 1"} {print}' "$WORK/mu_tr.ofe" > "$WORK/mu_trd.ofe"
+		awk '/^mesh/{print "mesh = bar_hex3.msh"; next} {print}' "$WORK/mu_trd.ofe" > "$WORK/mu_trd3.ofe"
+		for c in bar_tet2 bar_ho3 bar_hex3 bar_prismx3t bar_mix_tri3 tr tr3 trp trd trd3; do
 			rm -f "$WORK/ofe.out" "$WORK/ofe_transient.csv" "$WORK/mu_ref.csv"
 			(cd "$WORK" && "$OFE" -n 2 "mu_$c.ofe" > /dev/null 2>&1) || { echo "  mpisolve = 2 $c : the serial run failed -> NG" >&2; status=1; }
 			cp "$WORK/ofe.out" "$WORK/mu_ref.out" 2> /dev/null || true
@@ -6376,8 +6379,9 @@ sed 's/^mesh = .*/mesh = bar_tet2_fold.msh/' "$WORK/p2r.ofe" > "$WORK/p2x_fold.o
 th_reject "10-node mesh with folded elements" p2x_fold.ofe "is degenerate or inverted"
 # (e) 対応しない組み合わせ
 grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_tet2.msh"; next} {print}' > "$WORK/p2base.ofe"
-awk '/^frequency/{next} /^analysis/{print "gauge = 1"; print "transient = 2e-4 5"} {print}' "$WORK/p2base.ofe" > "$WORK/p2x_g.ofe"
-th_reject "order-2 A with gauge = 1 in the time domain" p2x_g.ofe "second-order (10-node) mesh supports gauge = 0"
+cp "$SRC/bar_tet2c.msh" "$SRC/edge_test.ofe" "$WORK/"
+awk '/^mesh/{print "mesh = bar_tet2c.msh"; next} /^analysis/{print "gauge = 1"} {print}' "$WORK/edge_test.ofe" > "$WORK/p2x_g.ofe"
+th_reject "order-2 E with gauge = 1" p2x_g.ofe "gauge = 0 and the iterative solver with analysis E"
 # (f) 場の出力 (重心の B・J、ゲージ不変)。100 Hz では J が一様なので 1 次と同じ恒等式が使える :
 #     体積・|J| = σV/L・符号つきの平均・場の損失 Σ|J|²V/(2σ) = ½Re(V I)
 sed -e "s/^frequency = .*/frequency = 1e2/" -e "s/^analysis = A/fieldout = 1\nanalysis = A/" "$WORK/p2base.ofe" > "$WORK/p2_fld.ofe"
@@ -6605,8 +6609,8 @@ mesh_reject "order-3 edge self test on a curved mesh" prx_ecurv.ofe
 grep -q "needs straight-sided elements" "$WORK/ofe.log" || { echo "  *** it was rejected for a different reason than: needs straight-sided elements" >&2; status=1; }
 # (i)
 grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_ho3.msh"; next} {print}' > "$WORK/prbase.ofe"
-awk '/^analysis/{print "gauge = 1"; print "transient = 1e-6 4"} {print}' "$WORK/prbase.ofe" > "$WORK/prx_g.ofe"
-th_reject "order-3 A transient with gauge = 1" prx_g.ofe "supports gauge = 0 and the iterative solver in the time domain"
+awk '/^mesh/{print "mesh = bar_ho3.msh"; next} /^analysis/{print "gauge = 1"} {print}' "$WORK/edge_test.ofe" > "$WORK/prx_g.ofe"
+th_reject "order-3 E with gauge = 1" prx_g.ofe "gauge = 0 and the iterative solver with analysis E"
 # (i') ゲージ固定 (gauge = 1) と直接解法 (direct = 1)。ψ ∈ P_r の勾配は実体の次元について区分的に三角なので、
 #     Whitney は 1 次・2 次と同じ awall 優先の全域木 (木の辺は r 個の関数を全部 0)、辺・面・内部の泡の勾配は
 #     参照四面体で最小 2 乗に解いた対角ブロックの非特異な小行列の行 (辺 r−1・面 (r−1)(r−2)/2・内部
@@ -6787,8 +6791,6 @@ set -- $(p2_rl hxbh.ofe) $(awk -v f=1e2 -v mode=nl -v I=250 -f "$SRC/bar_layer.a
 compare "hexahedra order 3, nonlinear layer, I = 250 A : R == self-consistent closed form [ohm]" "$1" "$3" 1e-7
 compare "hexahedra order 3, nonlinear layer, I = 250 A : L == self-consistent closed form [H]" "$2" "$4" 1e-7
 # (i)
-grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_hex3.msh"; next} /^frequency/{next} /^analysis/{print "gauge = 1"; print "transient = 1e-6 4"} {print}' > "$WORK/hxx_tr.ofe"
-th_reject "order-3 hexahedra, A transient with gauge = 1" hxx_tr.ofe "supports gauge = 0 and the iterative solver only in the time domain"
 
 # ---- 高次の角柱の辺要素 (analysis = A、18 / 40 / 75 / 126 節点、eddy3d_pr.c の角柱) ----
 #
@@ -6902,8 +6904,6 @@ for c in "bar_air bar_air_prismy2f" "bar_air bar_air_prismy3" "bar_eddy bar_pris
 	compare "prisms, $m : gauge = 1 + direct = 1 == gauge = 0 : R [ohm]" "$1" "$r0" 1e-6
 	compare "prisms, $m : gauge = 1 + direct = 1 == gauge = 0 : L [H]" "$2" "$l0" 1e-6
 done
-grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_prismy3.msh"; next} /^frequency/{next} /^analysis/{print "gauge = 1"; print "transient = 1e-6 4"} {print}' > "$WORK/pxx_g.ofe"
-th_reject "order-3 prisms, A transient with gauge = 1" pxx_g.ofe "supports gauge = 0 and the iterative solver only in the time domain"
 
 # ---- 高次の辺要素の種別の混在 (analysis = A / E、四面体・六面体・角柱が同じ次数 2〜5、eddy3d_pr.c の混在の分岐) ----
 #
@@ -7047,8 +7047,6 @@ set -- $(p2_rl mxbh.ofe) $(awk -v f=1e2 -v mode=nl -v I=250 -f "$SRC/bar_layer.a
 compare "mixed pt order 3, nonlinear layer, I = 250 A : R == self-consistent closed form [ohm]" "$1" "$3" 1e-7
 compare "mixed pt order 3, nonlinear layer, I = 250 A : L == self-consistent closed form [H]" "$2" "$4" 1e-7
 # (i)
-grep -v '^#' "$WORK/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_mix_hp3.msh"; next} /^frequency/{next} /^analysis/{print "gauge = 1"; print "transient = 1e-6 4"} {print}' > "$WORK/mxx_g.ofe"
-th_reject "mixed order 3, A transient with gauge = 1" mxx_g.ofe "supports gauge = 0 and the iterative solver only in the time"
 awk '/^analysis/{print "bh = 2 100 0.5"} {print}' "$WORK/edge_test.ofe" | sed 's/^mesh = .*/mesh = bar_mix_pt3.msh/' > "$WORK/mxx_ebh.ofe"
 th_reject "mixed order 3, edge self test (E) with a bh material" mxx_ebh.ofe "on a mixed high-order mesh supports linear materials only"
 # 角柱があれば六面体と四面体の同居を許すが、直接接する面 (四角形を三角形 2 枚が覆う) は位相の検査 (elem_face_check) で弾く
@@ -7297,6 +7295,79 @@ res=$(awk -v gr="$yre" -v gi="$yim" -v a1="$hr16" -v b1="$hi16" -v a2="$hr32" -v
 	printf "%s (16 steps %.2e, 32 steps %.2e, ratio %.2f; Richardson %.2e)", ok, e1, e2, q, er }')
 echo "  order-3 hexahedra, sine at 10 kHz : steady state -> frequency-domain Y (backward Euler, first order) : $res"
 case "$res" in NG*) status=1 ;; esac
+
+# ---- 3 次元渦電流の過渡解析のゲージ固定と直接解法 (gauge = 1 + direct = 1、1〜7 次) ----
+#
+# (A, χ) → (A + Gψ, χ − Δψ) で不変なので I(t) と仕事はゲージに依らず、反復解法 (gauge = 0) と一致する。線形なら係数行列が
+# 全刻みで同じなので分解は 1 回だけ。1 次の格子は gauge を黙って無視していて direct = 1 が特異な系を分解して必ず失敗していた
+# (ピボット −2e-5、実測)。零空間が残っていないことはピボットの桁落ちで見る。6 次以上の反復解法は実用にならない
+# (同じ 8 刻みの棒が六面体 59 秒 / 角柱 100 秒以上、直接解法なら 3 / 4 秒) ので、互いに別の空間の 6 次の六面体と角柱を比べる
+echo "[A + transient, direct] gauge = 1 + direct = 1 in the time domain (one factorization for all steps)"
+trd_run() {	# trd_run <名前> <格子> <0 | 1 (gauge) | 2 (gauge + direct)> <元の入力> [追加の行]
+	cp "$SRC/$2.msh" "$WORK/"
+	grep -v '^#' "$SRC/$4.ofe" | awk -v m="$2" -v g="$3" -v x="${5:-}" '/^mesh/{print "mesh = " m ".msh"; next} /^(frequency|current|solver|bh)/{next}
+		/^voltage/ && (x ~ /ja = /) { print "voltage = 1e-2"; next }		# 1 V の段差は J-A では強すぎてどちらの解法も失敗する
+		/^analysis/{ if (g > 0) print "gauge = 1"; if (g > 1) print "direct = 1"; if (x != "") { nx = split(x, xa, ";"); for (i = 1; i <= nx; i++) print xa[i] }
+			print "solver = 100000 20000 1e-11"; print "transient = 2e-6 8" } {print}' > "$WORK/$1.ofe"
+	(cd "$WORK" && "$OFE" -n 2 "$1.ofe" > /dev/null 2>&1 && cp ofe_transient.csv "$1.csv" && cp ofe.log "$1.log") || { echo "  $1 : the run failed -> NG" >&2; status=1; : > "$WORK/$1.csv"; : > "$WORK/$1.log"; }
+}
+trd_cmp() {	# trd_cmp <ラベル> <a> <b> <許容> : I(t) と 3 つの仕事の最大の相対差
+	res=$(paste -d, "$WORK/$2.csv" "$WORK/$3.csv" | awk -F, -v tol="$4" 'NR > 1 { n++; for (k = 3; k <= 6; k++) { d = $k - $(k + 7); if (d < 0) d = -d
+			r = (k == 3) ? $k : $4; if (r < 0) r = -r; if (r > 0) { d /= r; pos = 1 } if (!(d <= m)) m = d } }
+		END { printf "%s (%d steps, max %.1e)", ((n == 8) && pos && (m <= tol)) ? "OK" : "NG", n, m + 0 }')
+	echo "  $1 : I(t), W_in, W_mag, W_joule : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+trd_fact() {	# trd_fact <ラベル> <名前> : 分解は 1 回だけ、ピボットに桁落ちが無い
+	res=$(awk '/smallest pivot \/ diagonal/ { v = $NF; n++ } /1 factorization for 8 steps/ { f = 1; r = $NF }
+		END { printf "%s (pivot %s, residual %s)", ((n == 1) && f && (v + 0 > 1e-6) && (r + 0 < 1e-9)) ? "OK" : "NG", v, r }' "$WORK/$2.log")
+	echo "  $1 : one factorization, smallest pivot / diagonal > 1e-6 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+# (a) 1 次 : 反復解法のゲージ固定も (木の辺が固定されたことはログで見る)
+trd_run trd_t1_0 bar_tet 0 bar_eddy
+trd_run trd_t1_1 bar_tet 1 bar_eddy
+trd_run trd_t1_2 bar_tet 2 bar_eddy
+trd_cmp "order 1, gauge = 1 (iterative) == gauge = 0" trd_t1_0 trd_t1_1 1e-7
+if grep -q "gauge : [1-9][0-9]* tree edges ([1-9][0-9]* beyond the wall)" "$WORK/trd_t1_1.log"; then
+	echo "  order 1 : gauge = 1 fixes tree edges in the time domain -> OK"
+else
+	echo "  order 1 : gauge = 1 was silently ignored in the time domain -> NG" >&2; status=1
+fi
+trd_cmp "order 1, direct == iterative" trd_t1_0 trd_t1_2 1e-7
+trd_fact "order 1" trd_t1_2
+# (b) 空気層 (2 材料) と 2 次 / 3 次の四面体・六面体・角柱・混在
+for c in "air1 bar_air bar_air" "air3 bar_air_ho3c bar_air" "t2 bar_tet2c bar_eddy" "t3 bar_ho3c bar_eddy" "h3 bar_hex3 bar_eddy" \
+	"p3 bar_prismy3 bar_eddy" "m3 bar_mix_tri3 bar_eddy"; do
+	set -- $c
+	trd_run "trd_$1_0" "$2" 0 "$3"
+	trd_run "trd_$1_2" "$2" 2 "$3"
+	trd_cmp "$2, direct == iterative" "trd_$1_0" "trd_$1_2" 1e-7
+	trd_fact "$2" "trd_$1_2"
+done
+# (c) 非線形 (接線が変わるので反復ごとに分解) : B-H の導体 (1〜3 次) と J-A (1 次の四面体・六面体の積分点ごとの状態・3 次)。刻みごとの反復回数 (最後の列) も同じ
+for c in "bh1 bar_tet bh" "bh2 bar_tet2c bh" "bh3 bar_ho3c bh" "ja1 bar_tet ja" "jah bar_hex ja" "ja3 bar_ho3c ja"; do
+	set -- $c
+	case "$3" in bh) x="bh = 2 100 0.5" ;; *) x="ja = 2 1.6e6 1100 1.6e-3 400 0.2" ;; esac
+	x="$x;nlsolver = 50 1e-9 1"
+	trd_run "trd_$1_0" "$2" 0 bar_eddy "$x"
+	trd_run "trd_$1_2" "$2" 2 bar_eddy "$x"
+	trd_cmp "$2 + $3, direct == iterative" "trd_$1_0" "trd_$1_2" 1e-6
+done
+# (d) 6 次
+trd_run trd_h6 bar_hex6c 2 bar_eddy
+trd_run trd_p6 bar_prismy6c 2 bar_eddy
+trd_fact "order-6 hexahedra" trd_h6
+trd_fact "order-6 prisms" trd_p6
+compare "order-6 hexahedra == order-6 prisms : I(t_end) [A]" "$(awk -F, 'END { print $3 }' "$WORK/trd_h6.csv")" "$(awk -F, 'END { print $3 }' "$WORK/trd_p6.csv")" 1e-5
+# (e) 電極が awall の辺でつながらない格子は端子電圧がずれるので失敗させる
+grep -v '^awall' "$WORK/trd_t1_1.ofe" > "$WORK/trdx_nw.ofe"
+(cd "$WORK" && "$OFE" -n 2 trdx_nw.ofe > /dev/null 2>&1) && rc=0 || rc=$?
+if [ "$rc" != 0 ] && grep -q "electrodes are not connected through awall edges" "$WORK/ofe.log"; then
+	echo "  order 1, gauge = 1 without awall : rejected -> OK"
+else
+	echo "  order 1, gauge = 1 without awall : not rejected for the expected reason -> NG" >&2; status=1
+fi
 
 # ---- 3 次元渦電流 + ヒステリシスの過渡解析 (analysis = A + transient + ja、ベクトル J-A、四面体) ----
 #

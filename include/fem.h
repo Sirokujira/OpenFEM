@@ -193,6 +193,15 @@ typedef struct {
 	double  *val;				// [nnz]
 } crs_t;
 
+// 実対称の直接解法 (スカイライン Cholesky) の分解。係数行列が変わらない過渡解析で刻みごとに使い回す
+typedef struct {
+	int      n;
+	int32_t *perm, *ip, *first;
+	int64_t *sp;
+	double  *L;
+	double   pmin;		// ピボットの桁落ち (s_i / a_ii の最小。特異な系で 0 に近づく)
+} chol_t;
+
 // ---- グローバル ----
 
 EXTERN char Title[BUFSIZ];

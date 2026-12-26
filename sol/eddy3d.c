@@ -391,6 +391,34 @@ int edge_tree_gauge(const unsigned char *pri, unsigned char *tree, int *comp)
 }
 
 
+// 1 次の辺要素のゲージ固定を固定行 fix に加える (過渡解析と交流の発熱)。木から決まる ψ が電極ごとに違う定数に
+// なると端子電圧がずれるので、電極が awall の辺でつながっていなければ失敗 (非 0) を返す
+static int ed_gauge_fix(FILE *fp_log, const unsigned char *wall, unsigned char *fix)
+{
+	unsigned char *tree = (unsigned char *)malloc((size_t)NEdge * sizeof(unsigned char));
+	int *comp = (int *)malloc((size_t)NNode * sizeof(int));
+	const int ntree = edge_tree_gauge(wall, tree, comp);
+	int bad = 0, ref = -1, ngauge = 0;
+	for (int i = 0; i < NEdge; i++) {
+		if (tree[i] && !fix[i]) ngauge++;
+		fix[i] |= tree[i];
+	}
+	for (int i = 0; i < NNode; i++) {
+		if (NodeConductor[i] < 0) continue;
+		if (ref < 0) ref = comp[i];
+		else if (comp[i] != ref) bad = 1;
+	}
+	fprintf(fp_log, "  gauge : %d tree edges (%d beyond the wall)\n", ntree, ngauge);
+	if (bad) {
+		fprintf(fp_log, "*** the electrodes are not connected through awall edges, "
+			"so the tree gauge would shift the terminal voltage; use gauge = 0\n");
+	}
+	free(tree);
+	free(comp);
+	return bad;
+}
+
+
 // 行 row の (Kr + j Ki) x の値 (反作用の取り出しに使う)
 static void row_dot_c(const crs_t *Kr, const crs_t *Ki, int32_t row,
 	const double *xr, const double *xi, double *sr, double *si)
@@ -1400,6 +1428,8 @@ int solve_eddy3d_transient(FILE *fp_log)
 		fix[i] = wall[i];
 		nwall += wall[i];
 	}
+	// ゲージ固定 : (A, χ) → (A + Gψ, χ − (ψ^{n+1} − ψ^n)) で不変なので周波数領域と同じ木でよい (I・仕事は変わらない)
+	if (GaugeTree && ed_gauge_fix(fp_log, wall, fix)) ierr = 1;
 	unsigned char *cond = (unsigned char *)calloc((size_t)nn, sizeof(unsigned char));
 	for (int e = 0; e < nelem; e++) {
 		if (Material[edge_elem_mat(e)].sigma <= 0) continue;
@@ -1445,6 +1475,12 @@ int solve_eddy3d_transient(FILE *fp_log)
 	double *fr = (FieldOut ? (double *)malloc((size_t)n * sizeof(double)) : NULL);
 	double *fi = (FieldOut ? (double *)malloc((size_t)n * sizeof(double)) : NULL);
 	fprintf(fp_log, "  %6s %13s %13s %13s %6s\n", "step", "t [s]", "V [V]", "I [A]", "iter");
+	// 直接解法 : 線形なら係数行列は全刻みで同じなので、分解は 1 回だけ (非線形は接線が変わるので solver_cg の中で毎回)
+	const int dir1 = (Direct && !hyst);
+	double rmax = 0;
+	chol_t LD;
+	memset(&LD, 0, sizeof(LD));
+	if (dir1 && !ierr && solver_direct_open(&LD, &K, fix, fp_log, "a3t")) ierr = 1;
 	for (int st = 1; (st <= TransientSteps) && !ierr; st++) {
 		const double t = st * dt;
 		const double v = Volt * ed_wave(t);
@@ -1461,7 +1497,14 @@ int solve_eddy3d_transient(FILE *fp_log)
 		if (!hyst) {
 			// 初期値は前の刻みの解 (固定の行は 0)
 			for (int i = 0; i < n; i++) u[i] = (fix[i] ? 0 : x[i]);
-			it = solver_cg(&K, b, u, fix, Solver.maxiter, Solver.nout, Solver.converg, NULL, "a3t");
+			if (dir1) {
+				const double rel = solver_direct_step(&LD, &K, b, u, fix, w1);
+				if (rel > rmax) rmax = rel;
+				it = ((rel < 1e-6) ? 0 : -1);
+			}
+			else {
+				it = solver_cg(&K, b, u, fix, Solver.maxiter, Solver.nout, Solver.converg, NULL, "a3t");
+			}
 			if (it < 0) {
 				fprintf(fp_log, "*** linear solver did not converge (step %d)\n", st);
 				ierr = 1;
@@ -1525,6 +1568,10 @@ int solve_eddy3d_transient(FILE *fp_log)
 		}
 	}
 	free(fr); free(fi);
+	if (dir1 && !ierr) {
+		fprintf(fp_log, "  direct : 1 factorization for %d steps, largest residual = %.3e\n", TransientSteps, rmax);
+	}
+	solver_direct_close(&LD);
 	if (fcsv) fclose(fcsv);
 	if (hyst && !ierr) {
 		fprintf(fp_log, "  nonlinear (%d tetrahedra) : fixed-point iterations = %ld (%d steps)\n",
@@ -1571,25 +1618,7 @@ int eddy3d_heat_open(FILE *fp_log)
 		nwall += wall[i];
 	}
 	int ierr = 0;
-	if (GaugeTree) {
-		unsigned char *tree = (unsigned char *)malloc((size_t)ne * sizeof(unsigned char));
-		int *comp = (int *)malloc((size_t)nn * sizeof(int));
-		edge_tree_gauge(wall, tree, comp);
-		int bad = 0, ref = -1;
-		for (int i = 0; i < ne; i++) EH.fix[i] |= tree[i];
-		for (int i = 0; i < nn; i++) {
-			if (NodeConductor[i] < 0) continue;
-			if (ref < 0) ref = comp[i];
-			else if (comp[i] != ref) bad = 1;
-		}
-		if (bad) {
-			fprintf(fp_log, "*** the electrodes are not connected through awall edges, "
-				"so the tree gauge would shift the terminal voltage; use gauge = 0\n");
-			ierr = 1;
-		}
-		free(tree);
-		free(comp);
-	}
+	if (GaugeTree && ed_gauge_fix(fp_log, wall, EH.fix)) ierr = 1;
 	free(wall);
 	EH.cond = (unsigned char *)calloc((size_t)nn, sizeof(unsigned char));
 	for (int e = 0; e < nelem; e++) {

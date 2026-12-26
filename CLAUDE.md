@@ -420,8 +420,7 @@ sh data/sample/rlc_check.sh "$PWD/bin/ofe" "$PWD/bin/ofe_post" /tmp/rlc-check
   (`assemble_eddy3d()` は NULL で呼ぶので従来の答えは不変)。100 Hz では DC の熱連成
   (電流 I/√2) と 9 桁一致するのが σ(T) の配線の検査。端子電流を実数にそろえる複素倍率の
   位相は損失に効かない (|s|² だけ) ので、その誤りは検出できない (等価)。
-  高次の交流の発熱も `gauge = 1` + `direct = 1` で解ける (周波数領域と同じ系。setup の検査は `TransientOn && !ThermalOn` で弾く —
-  `transient` は `thermal` と組めば熱の過渡解析なので弾かない)。6 次以上は反復解法が実用にならない。
+  高次の交流の発熱も `gauge = 1` + `direct = 1` で解ける (周波数領域と同じ系。`E` だけ setup で弾く)。6 次以上は反復解法が実用にならない。
   **断面 2 次元 (`thermal` + `F`) は `eddy2d_heat_solve` (solve.c)**: 要素ごとの σ(T) を
   `assemble_mass_tri_sig()` に渡し (NULL なら従来の CondSigma)、損失 ½∫σ|V'−jωAz|² を
   組み立てと同じ質量行列の上で積分するので Σf = ½|I|²R が厳密。σ(T) は F の系統
@@ -454,7 +453,10 @@ sh data/sample/rlc_check.sh "$PWD/bin/ofe" "$PWD/bin/ofe_post" /tmp/rlc-check
   σ の材料を置く (導体を渦電流に入れる誤りが等価にならないように) — 間隙は Bump で刻む (面積が揃うと平均の重みの誤りが等価)。
 - **3 次元渦電流の過渡解析 (`A` + `transient`) は eddy3d.c の `solve_eddy3d_transient`**
   (後退 Euler、電圧駆動、線形)。**φ の代わりに χ = Δt φ を未知数にする**と係数行列が実対称・
-  半正定値になって CG で解ける (周波数領域の「節点の式を jω で割る」と同じ形)。電流は電極の
+  半正定値になって CG で解ける (周波数領域の「節点の式を jω で割る」と同じ形)。
+  `gauge = 1` + `direct = 1` は 1〜7 次で使える ((A, χ) → (A + Gψ, χ − Δψ) で不変なので周波数領域と同じ固定行)。線形は分解を
+  1 回だけ行い `solver_direct_step()` で刻みごとに代入する。**1 次の経路は固定行を自分で作るので `ed_gauge_fix()` を呼び忘れると
+  `gauge` が黙って無視され、`direct` は特異な系で落ちる** (実際にそうなっていた。答えは反復解法では変わらないのでログの木の辺の数で見る)。電流は電極の
   節点の反作用 Kx − M[A^n; 0] (右辺を引き忘れると DC の極限が −893%)。検査は DC の極限
   (I = G_dc V が `R` の G に 1e-9)、仕事の恒等式 V I Δt = (ΔA)ᵀ S A^{n+1} + zᵀMz、正弦波の
   定常が周波数領域の Y に 1 次で近づくこと (Richardson で 1e-3)。**電圧を刻みの始めで取る誤りは

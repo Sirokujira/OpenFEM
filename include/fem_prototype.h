@@ -208,6 +208,9 @@ int solver_cg(const crs_t *, const double *, double *, const unsigned char *,
 	int, int, double, FILE *, const char *);
 
 // solver_direct.c
+int solver_direct_open(chol_t *, const crs_t *, const unsigned char *, FILE *, const char *);
+double solver_direct_step(const chol_t *, const crs_t *, const double *, double *, const unsigned char *, double *);
+void solver_direct_close(chol_t *);
 int solver_direct(const crs_t *, const double *, double *, const unsigned char *,
 	FILE *, const char *);
 int solver_direct_c(const crs_t *, const crs_t *, double,
