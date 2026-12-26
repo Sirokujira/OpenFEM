@@ -7305,8 +7305,8 @@ case "$res" in NG*) status=1 ;; esac
 echo "[A + transient, direct] gauge = 1 + direct = 1 in the time domain (one factorization for all steps)"
 trd_run() {	# trd_run <名前> <格子> <0 | 1 (gauge) | 2 (gauge + direct)> <元の入力> [追加の行]
 	cp "$SRC/$2.msh" "$WORK/"
-	grep -v '^#' "$SRC/$4.ofe" | awk -v m="$2" -v g="$3" -v x="${5:-}" '/^mesh/{print "mesh = " m ".msh"; next} /^(frequency|current|solver|bh)/{next}
-		/^voltage/ && (x ~ /ja = /) { print "voltage = 1e-2"; next }		# 1 V の段差は J-A では強すぎてどちらの解法も失敗する
+	grep -v '^#' "$SRC/$4.ofe" | awk -v m="$2" -v g="$3" -v x="${5:-}" -v v="${TRDV:-1e-2}" '/^mesh/{print "mesh = " m ".msh"; next} /^(frequency|current|solver|bh)/{next}
+		/^voltage/ && (x ~ /ja = /) { print "voltage = " v; next }		# 1 V (深い飽和) は下の [J-A, strong drive] で見る
 		/^analysis/{ if (g > 0) print "gauge = 1"; if (g > 1) print "direct = 1"; if (x != "") { nx = split(x, xa, ";"); for (i = 1; i <= nx; i++) print xa[i] }
 			print "solver = 100000 20000 1e-11"; print "transient = 2e-6 8" } {print}' > "$WORK/$1.ofe"
 	(cd "$WORK" && "$OFE" -n 2 "$1.ofe" > /dev/null 2>&1 && cp ofe_transient.csv "$1.csv" && cp ofe.log "$1.log") || { echo "  $1 : the run failed -> NG" >&2; status=1; : > "$WORK/$1.csv"; : > "$WORK/$1.log"; }
@@ -7369,6 +7369,76 @@ else
 	echo "  order 1, gauge = 1 without awall : not rejected for the expected reason -> NG" >&2; status=1
 fi
 
+# ---- 1 刻みで深い飽和まで進む J-A (断面 2 次元の電流掃引 / 過渡解析、3 次元の A) ----
+#
+# 以前は cosh / sinh の桁あふれで NaN になるか、B の等分割が飽和の膝をまたいで H が 100 倍ずれ、固定点が往復して
+# 収束しなかった (2 次元の掃引は残差 1e3 のまま警告だけで B = 273 T を出していた、実測)。今は粗すぎる刻みを H の
+# 変化を抑えた刻み (JaHstep) で積分し、差分の傾きと直線探索で解く。
+#   (a) 板間は H = I / W が厳密 (Ampere)。磁化曲線は左右対称なので B(-I) = -B(I)、仕事の収支も合う
+#   (b) 1 方向の場ではベクトル J-A がスカラーと一致する。横成分の硬い項の抑えを外すと横の B の丸めだけで H が跳ぶ
+#   (c) 同じパラメータの異方性 = 等方性 (Langevin の式が別の関数)
+#   (d) 3 次元の 1 V の段差 : 直接 = 反復、2 次の四面体と 1 次の六面体 (別の空間・別の経路) が近い
+echo "[J-A, strong drive] steps that go from the virgin state into deep saturation"
+jsd_run() {	# jsd_run <名前> <元の入力> <期待する終了コード> <sed の式>
+	sed -e "$4" "$SRC/$2.ofe" > "$WORK/$1.ofe"
+	(cd "$WORK" && "$OFE" -n 1 "$1.ofe" > /dev/null 2>&1) && rc=0 || rc=$?
+	cp "$WORK/ofe.log" "$WORK/$1.log"; cp "$WORK/ofe_transient.csv" "$WORK/$1.csv" 2> /dev/null
+	if [ "$rc" != "$3" ]; then echo "  $1 : exit code $rc (expected $3) -> NG" >&2; status=1; fi
+}
+jsd_table() { awk '/^ +step +I \[A\] +H \[A/ { f = 1; next } /hysteresis work/ { f = 0; gsub(/,/, ""); print "W", $6, $11 } f && ($1 + 0 > 0) && (NF == 6) { print $1, $2, $3, $4 }' "$WORK/$1.log"; }
+JSD='s/^currentsweep.*/currentsweep = 1000 0 -1000 20 -20/'
+jsd_run jsd_s plate_line_ja 0 "$JSD"
+jsd_run jsd_v plate_line_ja 0 "$JSD;s/^jasub.*/&\njavector = 1/"
+jsd_run jsd_a plate_line_ja 0 "$JSD;s/^jasub.*/&\njavector = 1\njaaxis = 2 x 1.6e6 1100 1.6e-3 400 0.2/"
+for c in jsd_s jsd_v jsd_a; do jsd_table $c > "$WORK/$c.tab"; done
+res=$(awk '$1 == "W" { if ($2 + 0 != 0) { w = ($2 - $3) / $2; if (w < 0) w = -w; nw++ } next } { n++; h = $2 / 1e-3; d = $3 - h; if (d < 0) d = -d; if ($2 != 0) { if (h < 0) h = -h; d /= h; if (d > e) e = d } b[n] = $4 }
+	END { s = b[1] + b[3]; if (s < 0) s = -s; s /= (b[1] > 0) ? b[1] : 1
+		printf "%s (H %.1e, symmetry %.1e, work %.1e, B = %s T)", ((n == 5) && (nw == 1) && (b[1] > 3) && (b[1] < 3.5) && (e <= 1e-6) && (s <= 1e-6) && (w <= 1e-6)) ? "OK" : "NG", e, s, w, b[1] }' "$WORK/jsd_s.tab")
+echo "  current sweep to 1 MA/m in one step : H = I / W, B(-I) = -B(I), work balance : $res"
+case "$res" in NG*) status=1 ;; esac
+for c in "jsd_v vector == scalar (field along one direction)" "jsd_a anisotropic with equal parameters == scalar"; do
+	set -- $c; k=$1; shift
+	res=$(paste "$WORK/jsd_s.tab" "$WORK/$k.tab" | awk '$1 != "W" && ($2 != 0) { n++; for (k = 3; k <= 4; k++) { d = ($k - $(k + 4)) / $k; if (d < 0) d = -d; if (!(d <= m)) m = d } }
+		END { printf "%s (%d points, max %.1e)", ((n == 4) && (m <= 1e-6)) ? "OK" : "NG", n, m + 0 }')
+	echo "  $* : $res"
+	case "$res" in NG*) status=1 ;; esac
+done
+# 収束はするが B の等分割が粗い刻み (既定の jasub = 20 で未磁化から 3 kA/m) : 解き直さないと B が −0.56% (実測)
+jsd_run jsd_c plate_line_ja 0 's/^currentsweep.*/currentsweep = 3/;s/^jasub.*/jasub = 20/'
+jsd_run jsd_f plate_line_ja 0 's/^currentsweep.*/currentsweep = 3/;s/^jasub.*/jasub = 5000/'
+compare "one step to 3 kA/m, jasub = 20 == jasub = 5000 : B [T]" "$(jsd_table jsd_c | awk '$1 == 1 { print $4 }')" "$(jsd_table jsd_f | awk '$1 == 1 { print $4 }')" 1e-3
+if grep -q "bounded H increments" "$WORK/jsd_c.log" && ! grep -q "bounded H increments" "$WORK/jsd_f.log"; then
+	echo "  the coarse step is redone, the fine one is not -> OK"
+else
+	echo "  coarse step detection : wrong -> NG" >&2; status=1
+fi
+# 過渡解析 (渦電流 + J-A) : 100 A の刻みで 2000 A まで。準静的に近いので平均の H は I / W
+jsd_run jsd_t plate_line_ja_eddy 0 's/^current = .*/current = 1000/;s/^transient.*/transient = 0.011 22/'
+res=$(awk -F, 'NR > 1 { n++; h = $2 / 1e-3; d = $4 - h; if (d < 0) d = -d; if (d > e) e = d; b = $5 } END { printf "%s (%d steps, max |dH| / 2 MA/m = %.1e, B_end = %.4f T)", ((n == 22) && (e / 2e6 <= 1e-3) && (b > 4) && (b < 5)) ? "OK" : "NG", n, e / 2e6, b }' "$WORK/jsd_t.csv")
+echo "  2-D transient with eddy currents to 2 MA/m : $res"
+case "$res" in NG*) status=1 ;; esac
+# 行列の傾き (積分の差分) の誤りは答えを変えず回数だけを増やす (実測 : 掃引 36、過渡 102。終点の χ の傾きだと 48 / 176)
+res=$(awk 'FNR == NR { if ($0 ~ /^ +step +I/) { f = 1; next } if ($0 ~ /hysteresis work/) f = 0; if (f && (NF == 6)) a += $6; next } /^[0-9]/ { split($0, q, ","); b += q[6] }
+	END { printf "%s (sweep %d, transient %d)", ((a > 0) && (a <= 44) && (b > 0) && (b <= 130)) ? "OK" : "NG", a, b }' "$WORK/jsd_s.log" "$WORK/jsd_t.csv")
+echo "  number of iterations with the difference tangent : $res"
+case "$res" in NG*) status=1 ;; esac
+# 3 次元
+JAX="ja = 2 1.6e6 1100 1.6e-3 400 0.2"
+TRDV=1
+trd_run jsd_1i bar_tet 0 bar_eddy "$JAX"
+trd_run jsd_1d bar_tet 2 bar_eddy "$JAX"
+trd_cmp "1 V, order 1, direct == iterative" jsd_1i jsd_1d 1e-5
+trd_run jsd_2 bar_tet2c 2 bar_eddy "$JAX"
+trd_run jsd_h bar_hex 2 bar_eddy "$JAX;nlsolver = 50 1e-7 1"
+compare "1 V, order-2 tetrahedra == order-1 hexahedra (different spaces) : I(t_end) [A]" "$(awk -F, 'END { print $3 }' "$WORK/jsd_2.csv")" "$(awk -F, 'END { print $3 }' "$WORK/jsd_h.csv")" 1e-2
+trd_run jsd_ha bar_hex 2 bar_eddy "$JAX;jaaxis = 2 x 1.6e6 1100 1.6e-3 400 0.2;nlsolver = 50 1e-7 1"
+trd_cmp "1 V, hexahedra, anisotropic with equal parameters == isotropic" jsd_h jsd_ha 1e-6
+if grep -q "J-A : [1-9][0-9]* steps were integrated with bounded H increments" "$WORK/jsd_h.log" && ! grep -q "bounded H increments" "$WORK/trd_jah_2.log"; then
+	echo "  bounded H increments are used at 1 V and not at 10 mV -> OK"
+else
+	echo "  bounded H increments : used in the wrong case -> NG" >&2; status=1
+fi
+TRDV=
 # ---- 3 次元渦電流 + ヒステリシスの過渡解析 (analysis = A + transient + ja、ベクトル J-A、四面体) ----
 #
 # 各刻みを固定点反復 (行列は dH/dB の対称部分のテンソル、残差は確定済みの状態から積分した H) で解く。

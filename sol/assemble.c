@@ -394,6 +394,12 @@ static void ja_langevin(const ja_t *ja, double he, double *man, double *dman)
 		*man = ja->ms * x / 3;
 		*dman = ja->ms / (3 * ja->a);
 	}
+	else if (ax > 300) {
+		// 深い飽和 : cosh / sinh は |x| > 710 で桁あふれして inf/inf = NaN になる (反復の途中の H でも踏む)。
+		// ここでは coth(x) = ±1、1/sinh² = 0 が倍精度で厳密なので、下の式とビット単位で同じ値
+		*man = ja->ms * (((x > 0) ? 1.0 : -1.0) - (1 / x));
+		*dman = (ja->ms / ja->a) * (1 / (x * x));
+	}
 	else {
 		const double sh = sinh(x);
 		*man = ja->ms * ((cosh(x) / sh) - (1 / x));
@@ -403,6 +409,39 @@ static void ja_langevin(const ja_t *ja, double he, double *man, double *dman)
 
 
 // dM/dH (Jiles-Atherton)。delta = dH の符号
+// 不可逆成分の分母 k − αf を、H の刻み hd で積分しているとき (ja_hpath) だけ (den⁴ + hd⁴)^¼ にする。
+// 不可逆成分は M を M_an へ長さ k で緩和させる硬い項なので、深い飽和で刻みが k を越えると陽的な積分が行き過ぎと停止
+// (δ_M) を繰り返し、H(B) に 0.2% の雑音が乗って固定点反復が残差 1e-5 の手前で止まる (実測)。こうすると 1 刻みで
+// M_an を行き過ぎず、hd ≪ k では 4 次の差しか無い (Heun の 2 次の精度は変わらない)。hd = 0 なら den そのもの。
+// αf ≥ k は帯磁率が無限大で M が跳ぶ側 (大きな反転で実際に入る)。den を 0 とみなして hd とすれば、B が与えられて
+// いるので 1 刻みで有限の跳びになり den = 0 の両側でつながる。負の den のまま帯磁率を 0 にすると、その境目で
+// 往復して B が進まなかった (実測、1 次四面体の電圧の反転)
+static double ja_den(const ja_t *ja, double den)
+{
+	if (!(ja->hd > 0)) return den;
+	const double z = ((den > 0) ? (den / ja->hd) : 0);
+	return ja->hd * sqrt(sqrt(1 + (z * z * z * z)));
+}
+
+// 不可逆成分の向き f̂ を、ΔB に垂直な成分だけ抑えたもの g (f̂ を返す行だけに使う)。B の横成分は動かないので
+// H の横成分は M の横成分の逆に動き、M の緩和は (1 + M_an/|He|) 倍速い (膝では長さ 1 A/m 程度)。縦と同じ抑えでは横に
+// 振動して、横の B が 1e-12 T あるだけで H が 20 A/m 跳んだ (実測)。He に垂直な成分で分けると、He が 0 を横切る所で
+// 磁化が動けなくなって反転の刻みが収束しなかった (実測)。hd = 0 なら f̂ そのもの (ビット単位で同じ)
+static void ja_irr_dir(const ja_t *ja, int n, double den, double sec, const double *db, const double *fh, double *g)
+{
+	for (int i = 0; i < n; i++) g[i] = fh[i];
+	if (!(ja->hd > 0)) return;
+	const double z = ((den > 0) ? (den / ja->hd) : 0), q = z * z * z * z, t = 1 + sec;
+	const double r = sqrt(sqrt((1 + q) / (q + (t * t * t * t))));
+	double fb = 0, b2 = 0;
+	for (int i = 0; i < n; i++) {
+		fb += fh[i] * db[i];
+		b2 += db[i] * db[i];
+	}
+	if (!(b2 > 0)) return;
+	for (int i = 0; i < n; i++) g[i] = (fb / b2 * db[i]) + (r * (fh[i] - (fb / b2 * db[i])));
+}
+
 static double ja_dmdh(const ja_t *ja, double h, double m, double delta)
 {
 	const double he = h + (ja->alpha * m);
@@ -413,7 +452,7 @@ static double ja_dmdh(const ja_t *ja, double h, double m, double delta)
 	// δ_M : 非物理な負の帯磁率を防ぐ
 	double irr = 0;
 	if ((dm * delta) > 0) {
-		const double den = (delta * ja->k) - (ja->alpha * dm);
+		const double den = delta * ja_den(ja, ja->k - (ja->alpha * dm * delta));
 		if (fabs(den) > 0) irr = (1 - ja->c) * dm / den;
 	}
 	const double num = irr + (ja->c * dman);
@@ -423,6 +462,183 @@ static double ja_dmdh(const ja_t *ja, double h, double m, double delta)
 	if (chi < 0) chi = 0;			// 単調性を保つ
 
 	return chi;
+}
+
+
+// ---- B の等分割が粗すぎるときの積分 (JaHstep = 1) ----
+//
+// B の等分割 (JaSub) は、1 刻みの ΔB が大きくて飽和の膝をまたぐと破綻する : dH/dB が膝で 1/(μ0 χ) から 1/μ0 まで
+// 数百倍になるので、H が 100 倍以上ずれる (実測、未磁化から 1.8 T まで 20 分割で H = 1.4e6、正しくは 8.2e3 A/m)。
+// 磁化曲線は H で見れば滑らかなので、H の弧長 τ を独立変数にする : N = (μ0 (I + χ))⁻¹、û = ΔB/|ΔB| として
+//   dh/dτ = N û / |N û|、dm/dτ = χ dh/dτ、ds/dτ = 1/|N û|   (s は B の道のり、0 から |ΔB| まで)
+// 刻みは JA_ETA x max(min(a, k), |He|) (Langevin と不可逆成分の尺度)。最後の 1 歩の長さは s がちょうど |ΔB| になる
+// ように求めるので、H(B) は B の連続で単調な関数になり、固定点反復と直線探索が使える。
+// **1 刻みの中で等分割と混ぜないこと** : 切り替わる点で H(B) が跳んで反復が収束しない (実測)
+#define JA_ETA 0.02
+#define JA_RCOARSE 0.5
+#define JA_HMAX 4000		// 1 回の積分の歩数の上限 (飽和から反対の飽和までで 1000 歩程度)
+
+typedef void (*ja_chi_fn)(const ja_t *, const double *, const double *, const double *, double [3][3]);
+static void ja_dhdb_vec3(const double chi[3][3], double nd[3][3]);
+
+static double ja_hscale(const ja_t *ja, int n, const double *h, const double *m)
+{
+	double sc = 1e300, hn2 = 0;
+	for (int i = 0; i < n; i++) {
+		double a = ja->a, k = ja->k, al = ja->alpha;
+		if (ja->aniso) {
+			// 面内 2 成分の軸の対応は使わず、3 軸の小さい方を尺度にする
+			for (int d = 0; d < 3; d++) {
+				const double *p = ja->axp[d];
+				if (p[1] < a) a = p[1];
+				if (p[3] < k) k = p[3];
+			}
+		}
+		if (a < sc) sc = a;
+		if (k < sc) sc = k;
+		const double he = h[i] + (al * m[i]);
+		hn2 += he * he;
+	}
+	const double hn = sqrt(hn2);
+	return ((hn > sc) ? hn : sc);
+}
+
+// 状態 (h, m) での H の向き e = dh/dτ、dm/dτ、ds/dτ
+static void ja_hrhs(const ja_t *ja, int n, ja_chi_fn fn, const double *h, const double *m, const double *u,
+	double *e, double *p, double *ds)
+{
+	double c[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, nd[3][3];
+	fn(ja, h, m, u, c);
+	ja_dhdb_vec3(c, nd);
+	double v2 = 0;
+	for (int i = 0; i < n; i++) {
+		e[i] = 0;
+		for (int j = 0; j < n; j++) e[i] += nd[i][j] * u[j];
+		v2 += e[i] * e[i];
+	}
+	const double v = sqrt(v2);
+	for (int i = 0; i < n; i++) e[i] /= v;
+	for (int i = 0; i < n; i++) {
+		p[i] = 0;
+		for (int j = 0; j < n; j++) p[i] += c[i][j] * e[j];
+	}
+	*ds = 1 / v;
+}
+
+// (h, m) を ΔB = db だけ進める (n = 1 / 2 / 3 成分)
+static void ja_hpath(const ja_t *ja, int n, ja_chi_fn fn, double *h, double *m, const double *db)
+{
+	double sb = 0;
+	for (int i = 0; i < n; i++) sb += db[i] * db[i];
+	sb = sqrt(sb);
+	if (!(sb > 0)) return;
+	double u[3] = {0, 0, 0};
+	for (int i = 0; i < n; i++) u[i] = db[i] / sb;
+	double s = 0;
+	ja_t js = *ja;			// 刻み hd を入れる写し
+	for (int it = 0; it < JA_HMAX; it++) {
+		double e1[3], p1[3], s1, e2[3], p2[3], s2, hp[3], mp[3];
+		const double d = JA_ETA * ja_hscale(ja, n, h, m);
+		double x = d, lo = 0, hi = d, flo = s - sb, fhi = 0;
+		int side = 0, last = 0;
+		for (int q = 0; q < 60; q++) {
+			js.hd = x;
+			ja_hrhs(&js, n, fn, h, m, u, e1, p1, &s1);
+			for (int i = 0; i < n; i++) {
+				hp[i] = h[i] + (x * e1[i]);
+				mp[i] = m[i] + (x * p1[i]);
+			}
+			ja_hrhs(&js, n, fn, hp, mp, u, e2, p2, &s2);
+			const double f = (s + (x * (s1 + s2) / 2)) - sb;
+			if ((q == 0) && (f < 0)) {
+				s += x * (s1 + s2) / 2;
+				break;
+			}
+			// 最後の 1 歩 : f(x) = 0 を挟み撃ち (Illinois 法)
+			last = 1;
+			if (fabs(f) <= (1e-15 * sb)) break;
+			if (f < 0) {
+				lo = x;
+				flo = f;
+				if (side == 1) fhi /= 2;
+				side = 1;
+			}
+			else {
+				hi = x;
+				fhi = f;
+				if (side == -1) flo /= 2;
+				side = -1;
+			}
+			const double xn = lo - (flo * (hi - lo) / (fhi - flo));
+			if (!(xn > lo) || !(xn < hi)) break;
+			x = xn;
+		}
+		for (int i = 0; i < n; i++) {
+			h[i] += x * (e1[i] + e2[i]) / 2;
+			m[i] += x * (p1[i] + p2[i]) / 2;
+		}
+		if (last) return;
+	}
+	// 場の向きが回りながら 1 刻みで大きく反転すると、不可逆成分の判定 (f・ΔB > 0) と H の進む向きが食い違って
+	// B が進まないことがある (実測)。残りは歩かず、この評価の解を収束と認めない (刻みを細かくすれば起きない)
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+	JaHfail++;
+}
+
+// ja_hpath の H(B) の傾き dH/dB を差分で作る (nd の n x n)。終点の χ から作る傾きは、硬い項を抑えた積分の H(B) と
+// 横成分で食い違い、固定点反復が進まなかった (実測、1 次四面体の 1 V で残差 2e-4 のまま)。ΔB が小さすぎれば 0 を返す
+static int ja_hslope(const ja_t *ja, int n, ja_chi_fn fn, const double *h0, const double *m0, const double *db,
+	const double *h, double nd[3][3])
+{
+	double sb = 0;
+	for (int i = 0; i < n; i++) sb += db[i] * db[i];
+	sb = sqrt(sb);
+	if (JaNoTangent || !(sb > 1e-9)) return 0;
+	const double eps = 1e-5 * sb;
+	for (int j = 0; j < n; j++) {
+		double hh[3], mm[3], d[3];
+		for (int i = 0; i < n; i++) { hh[i] = h0[i]; mm[i] = m0[i]; d[i] = db[i]; }
+		const double e = ((db[j] >= 0) ? eps : -eps);
+		d[j] += e;
+		ja_hpath(ja, n, fn, hh, mm, d);
+		for (int i = 0; i < n; i++) nd[i][j] = (hh[i] - h[i]) / e;
+	}
+	return 1;
+}
+
+// B の等分割の 1 分割で、始点と終点の傾きから出した H の増分が尺度の JA_RCOARSE 倍以上食い違えば粗すぎる
+// (これを満たす経路の H の誤差は 0.3% 以内、実測)
+static int ja_coarse_sub(const ja_t *ja, int n, const double *h, const double *m, const double *d1, const double *d2)
+{
+	double t = 0;
+	for (int i = 0; i < n; i++) t += (d2[i] - d1[i]) * (d2[i] - d1[i]);
+	return !(sqrt(t) <= (JA_RCOARSE * ja_hscale(ja, n, h, m)));
+}
+
+// J-A の材料があるか。反復の回数を使い切ったら粗さの判定に関わらず JaHstep で解き直す : 深い飽和では B の等分割の
+// 1 分割の ΔH が k の数倍になると行き過ぎと停止で H(B) に雑音が乗り、許容の少し上で止まる (実測 1e-8 に対し 3e-7)
+int ja_present(void)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		if (Material[m].ja.on) return 1;
+	}
+	return 0;
+}
+
+static void ja_coarse_count(void)
+{
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+	JaCoarse++;
+}
+
+// スカラーの J-A を ja_hpath に渡す形 (db[0] の符号が δ)
+static void ja_chi_sc(const ja_t *ja, const double *h, const double *m, const double *db, double chi[3][3])
+{
+	chi[0][0] = ja_dmdh(ja, h[0], m[0], ((db[0] >= 0) ? +1.0 : -1.0));
 }
 
 
@@ -443,7 +659,12 @@ void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
 	const double delta = ((db >= 0) ? +1.0 : -1.0);
 
 	double h = h0, m = m0;
-	for (int s = 0; s < nsub; s++) {
+	int coarse = 0;
+	if (JaHstep) {
+		const double dbt = b - b0;
+		ja_hpath(ja, 1, ja_chi_sc, &h, &m, &dbt);
+	}
+	for (int s = 0; !JaHstep && (s < nsub); s++) {
 		const double chi1 = ja_dmdh(ja, h, m, delta);
 		const double f1h = 1 / (MU0 * (1 + chi1));
 		const double f1m = chi1 / (MU0 * (1 + chi1));
@@ -452,7 +673,10 @@ void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
 		const double f2m = chi2 / (MU0 * (1 + chi2));
 		h += (f1h + f2h) / 2 * db;
 		m += (f1m + f2m) / 2 * db;
+		const double d1 = f1h * db, d2 = f2h * db;
+		if (ja_coarse_sub(ja, 1, &h, &m, &d1, &d2)) coarse = 1;
 	}
+	if (coarse) ja_coarse_count();
 
 	double chi = ja_dmdh(ja, h, m, delta);
 	// H(B) は確定済みの状態で枝が切り替わる (B が b0 の両側で傾きが違う折れ点を持つ)。
@@ -467,6 +691,11 @@ void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
 	*mout = m;
 	*hout = h;
 	*dhdb = 1 / (MU0 * (1 + chi));
+	if (JaHstep) {
+		const double dbt = b - b0;
+		double nd[3][3];
+		if (ja_hslope(ja, 1, ja_chi_sc, &h0, &m0, &dbt, &h, nd) && (nd[0][0] > 0)) *dhdb = nd[0][0];
+	}
 }
 
 
@@ -496,6 +725,11 @@ static void ja_langevin_ma(double ms, double a, double he, double *man, double *
 	if (fabs(x) < 1e-4) {
 		*man = ms * x / 3;
 		*dman = ms / (3 * a);
+	}
+	else if (fabs(x) > 300) {
+		// 深い飽和 (ja_langevin と同じ : cosh / sinh の桁あふれを避ける)
+		*man = ms * (((x > 0) ? 1.0 : -1.0) - (1 / x));
+		*dman = (ms / a) * (1 / (x * x));
 	}
 	else {
 		const double sh = sinh(x);
@@ -539,7 +773,7 @@ static void ja_chi_an(const ja_t *ja, int n, const int ax[3], const double *h, c
 		fd += f[i] * db[i];
 	}
 	const double fn = sqrt(fn2);
-	double irr = 0, fh[3] = {0, 0, 0};
+	double irr = 0, fh[3] = {0, 0, 0}, g[3] = {0, 0, 0};
 	if ((fn > 0) && (fd > 0)) {
 		double kf = 0, af = 0, s1 = 0, cf = 0;
 		for (int i = 0; i < n; i++) {
@@ -548,7 +782,12 @@ static void ja_chi_an(const ja_t *ja, int n, const int ax[3], const double *h, c
 			af += al[i] * fh[i] * fh[i];
 			s1 += (1 - cc[i]) * fh[i] * fh[i];
 		}
-		const double den = kf - (af * fn);
+		double sm = 0;
+		for (int i = 0; i < n; i++) {
+			if (sec[i] > sm) sm = sec[i];
+		}
+		ja_irr_dir(ja, n, kf - (af * fn), sm, db, fh, g);
+		const double den = ja_den(ja, kf - (af * fn));
 		if (fabs(den) > 0) irr = fn / den;
 		for (int i = 0; i < n; i++) {
 			for (int j = 0; j < n; j++) cf += fh[i] * cc[i] * can[i][j] * fh[j];
@@ -566,7 +805,7 @@ static void ja_chi_an(const ja_t *ja, int n, const int ax[3], const double *h, c
 	}
 	for (int i = 0; i < n; i++) {
 		for (int j = 0; j < n; j++) {
-			x[i][j] = ((1 - cc[i]) * irr * fh[i] * fh[j]) + (cc[i] * can[i][j]);
+			x[i][j] = ((1 - cc[i]) * irr * g[i] * fh[j]) + (cc[i] * can[i][j]);
 			a[i][j] = ((i == j) ? 1 : 0) - (cc[i] * can[i][j] * al[j]);
 		}
 	}
@@ -626,11 +865,12 @@ static void ja_chi_vec(const ja_t *ja, const double h[2], const double m[2], con
 	}
 	const double f[2] = {(sec * he[0]) - m[0], (sec * he[1]) - m[1]};
 	const double fn = sqrt((f[0] * f[0]) + (f[1] * f[1]));
-	double irr = 0, fh[2] = {0, 0};
+	double irr = 0, fh[2] = {0, 0}, g[2] = {0, 0};
 	if ((fn > 0) && (((f[0] * db[0]) + (f[1] * db[1])) > 0)) {
 		fh[0] = f[0] / fn;
 		fh[1] = f[1] / fn;
-		const double den = ja->k - (ja->alpha * fn);
+		ja_irr_dir(ja, 2, ja->k - (ja->alpha * fn), sec, db, fh, g);
+		const double den = ja_den(ja, ja->k - (ja->alpha * fn));
 		if (fabs(den) > 0) irr = (1 - ja->c) * fn / den;
 		// 単調性 (ja_dmdh の χ < 0 -> 0 と同じ) : f の向きの帯磁率を負にしない
 		const double along = irr + (ja->c * ((fh[0] * ((can[0][0] * fh[0]) + (can[0][1] * fh[1])))
@@ -640,7 +880,7 @@ static void ja_chi_vec(const ja_t *ja, const double h[2], const double m[2], con
 	double x[2][2], a[2][2], ai[2][2];
 	for (int i = 0; i < 2; i++) {
 		for (int j = 0; j < 2; j++) {
-			x[i][j] = (irr * fh[i] * fh[j]) + (ja->c * can[i][j]);
+			x[i][j] = (irr * g[i] * fh[j]) + (ja->c * can[i][j]);
 			a[i][j] = ((i == j) ? 1 : 0) - (ja->alpha * ja->c * can[i][j]);
 		}
 	}
@@ -686,6 +926,17 @@ static void ja_dhdb_vec(const double chi[2][2], double nd[2][2])
 }
 
 
+// 面内 2 成分の χ を ja_hpath に渡す形
+static void ja_chi_v2(const ja_t *ja, const double *h, const double *m, const double *db, double chi[3][3])
+{
+	double c[2][2];
+	ja_chi_vec(ja, h, m, db, c);
+	for (int i = 0; i < 2; i++) {
+		for (int j = 0; j < 2; j++) chi[i][j] = c[i][j];
+	}
+}
+
+
 // 状態 (b0, h0, m0) から b まで積分して H, M と、行列に使う正の微分磁気抵抗率 (B の向きの
 // dH/dB の成分) を返す。dref は db = 0 のときの駆動の向き (スカラーの δ = +1 に当たる)
 void ja_eval_vec(const ja_t *ja, const double b0[2], const double h0[2], const double m0[2],
@@ -697,7 +948,12 @@ void ja_eval_vec(const ja_t *ja, const double b0[2], const double h0[2], const d
 	if ((dd[0] == 0) && (dd[1] == 0)) { dd[0] = dref[0]; dd[1] = dref[1]; }
 
 	double h[2] = {h0[0], h0[1]}, m[2] = {m0[0], m0[1]};
-	for (int s = 0; s < nsub; s++) {
+	int coarse = 0;
+	if (JaHstep) {
+		const double dbt[2] = {b[0] - b0[0], b[1] - b0[1]};
+		ja_hpath(ja, 2, ja_chi_v2, h, m, dbt);
+	}
+	for (int s = 0; !JaHstep && (s < nsub); s++) {
 		double c1[2][2], n1[2][2], c2[2][2], n2[2][2];
 		ja_chi_vec(ja, h, m, dd, c1);
 		ja_dhdb_vec(c1, n1);
@@ -713,7 +969,9 @@ void ja_eval_vec(const ja_t *ja, const double b0[2], const double h0[2], const d
 			h[i] += (dh1[i] + dh2[i]) / 2;
 			m[i] += (dm1[i] + dm2[i]) / 2;
 		}
+		if (ja_coarse_sub(ja, 2, h, m, dh1, dh2)) coarse = 1;
 	}
+	if (coarse) ja_coarse_count();
 
 	// 行列の傾き : dH/dB の対称部分 (2x2 のテンソル)。B の向きの成分 (スカラーの dH/dB) だけを
 	// 等方的に使うと、向きが変わる点で横方向の剛性 (|H|/|B| に近い) を過小評価して固定点反復が
@@ -722,6 +980,15 @@ void ja_eval_vec(const ja_t *ja, const double b0[2], const double h0[2], const d
 	double cf[2][2], nf[2][2];
 	ja_chi_vec(ja, h, m, dd, cf);
 	ja_dhdb_vec(cf, nf);
+	if (JaHstep) {
+		const double dbt[2] = {b[0] - b0[0], b[1] - b0[1]};
+		double nd[3][3];
+		if (ja_hslope(ja, 2, ja_chi_v2, h0, m0, dbt, h, nd)) {
+			for (int i = 0; i < 2; i++) {
+				for (int j = 0; j < 2; j++) nf[i][j] = nd[i][j];
+			}
+		}
+	}
 	if (JaSafeSlope) {
 		// 両方の枝のうち剛性の大きい方 (最大固有値で比べる)
 		double c2[2][2], n2[2][2];
@@ -801,10 +1068,11 @@ static void ja_chi_vec3(const ja_t *ja, const double h[3], const double m[3], co
 	double f[3];
 	for (int i = 0; i < 3; i++) f[i] = (sec * he[i]) - m[i];
 	const double fn = sqrt((f[0] * f[0]) + (f[1] * f[1]) + (f[2] * f[2]));
-	double irr = 0, fh[3] = {0, 0, 0};
+	double irr = 0, fh[3] = {0, 0, 0}, g[3] = {0, 0, 0};
 	if ((fn > 0) && (((f[0] * db[0]) + (f[1] * db[1]) + (f[2] * db[2])) > 0)) {
 		for (int i = 0; i < 3; i++) fh[i] = f[i] / fn;
-		const double den = ja->k - (ja->alpha * fn);
+		ja_irr_dir(ja, 3, ja->k - (ja->alpha * fn), sec, db, fh, g);
+		const double den = ja_den(ja, ja->k - (ja->alpha * fn));
 		if (fabs(den) > 0) irr = (1 - ja->c) * fn / den;
 		double cf = 0;
 		for (int i = 0; i < 3; i++) {
@@ -816,7 +1084,7 @@ static void ja_chi_vec3(const ja_t *ja, const double h[3], const double m[3], co
 	double x[3][3], a[3][3], ai[3][3];
 	for (int i = 0; i < 3; i++) {
 		for (int j = 0; j < 3; j++) {
-			x[i][j] = (irr * fh[i] * fh[j]) + (ja->c * can[i][j]);
+			x[i][j] = (irr * g[i] * fh[j]) + (ja->c * can[i][j]);
 			a[i][j] = ((i == j) ? 1 : 0) - (ja->alpha * ja->c * can[i][j]);
 		}
 	}
@@ -899,7 +1167,12 @@ void ja_eval_vec3(const ja_t *ja, const double b0[3], const double h0[3], const 
 
 	double h[3], m[3];
 	for (int i = 0; i < 3; i++) { h[i] = h0[i]; m[i] = m0[i]; }
-	for (int s = 0; s < nsub; s++) {
+	int coarse = 0;
+	if (JaHstep) {
+		const double dbt[3] = {b[0] - b0[0], b[1] - b0[1], b[2] - b0[2]};
+		ja_hpath(ja, 3, ja_chi_vec3, h, m, dbt);
+	}
+	for (int s = 0; !JaHstep && (s < nsub); s++) {
 		double c1[3][3], n1[3][3], c2[3][3], n2[3][3], dh1[3], dm1[3], hp[3], mp[3], dh2[3], dm2[3];
 		ja_chi_vec3(ja, h, m, dd, c1);
 		ja_dhdb_vec3(c1, n1);
@@ -914,11 +1187,17 @@ void ja_eval_vec3(const ja_t *ja, const double b0[3], const double h0[3], const 
 			h[i] += (dh1[i] + dh2[i]) / 2;
 			m[i] += (dm1[i] + dm2[i]) / 2;
 		}
+		if (ja_coarse_sub(ja, 3, h, m, dh1, dh2)) coarse = 1;
 	}
+	if (coarse) ja_coarse_count();
 
 	double cf[3][3], nf[3][3];
 	ja_chi_vec3(ja, h, m, dd, cf);
 	ja_dhdb_vec3(cf, nf);
+	if (JaHstep) {
+		const double dbt[3] = {b[0] - b0[0], b[1] - b0[1], b[2] - b0[2]};
+		ja_hslope(ja, 3, ja_chi_vec3, h0, m0, dbt, h, nf);
+	}
 	if (JaSafeSlope) {
 		double c2[3][3], n2[3][3];
 		const double dr[3] = {-dd[0], -dd[1], -dd[2]};
@@ -965,7 +1244,7 @@ static double ja_vec3_selftest_dir(const ja_t *ja, const ja_t *js, const double 
 
 // 3 成分のベクトル J-A を向きを固定した経路で動かし、スカラーの J-A と比べる。異方性 (jaaxis) なら
 // 各軸に沿った経路をその軸のパラメータのスカラーの J-A と比べる (成分ごとのパラメータの取り違えの検査)
-double ja_vec3_selftest(const ja_t *ja)
+static double ja_vec3_selftest_mode(const ja_t *ja)
 {
 	if (!ja->aniso) {
 		const double u[3] = {1.0 / 3, 2.0 / 3, 2.0 / 3};
@@ -981,6 +1260,19 @@ double ja_vec3_selftest(const ja_t *ja)
 		if (!(e <= emax)) emax = e;
 	}
 	return emax;
+}
+
+
+// 等分割と H の刻み (JaHstep) の両方の積分で比べる
+double ja_vec3_selftest(const ja_t *ja)
+{
+	const int hs = JaHstep;
+	JaHstep = 0;
+	const double e0 = ja_vec3_selftest_mode(ja);
+	JaHstep = 1;
+	const double e1 = ja_vec3_selftest_mode(ja);
+	JaHstep = hs;
+	return ((e1 <= e0) ? e0 : e1);
 }
 
 
@@ -1080,6 +1372,8 @@ void ja_commit(int64_t ncell)
 // 反復中の状態は JaBn / JaMn に書き、収束後に JaB / JaM へ確定させる。
 void assemble_ja(const double *az, double *res, double *nucell)
 {
+	JaCoarse = 0;
+	JaHfail = 0;
 	if (MeshMode && (MeshDim == 2)) {
 		assemble_ja_tri(az, res, nucell);
 		return;
