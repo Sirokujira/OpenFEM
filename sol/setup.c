@@ -46,7 +46,7 @@ static void alloc_matrices(void)
 	memset(Rfmat, 0, msize);
 	memset(Lfmat, 0, msize);
 	memset(Pfemat, 0, msize);
-	HaveC = HaveL = HaveR = HaveM = HaveS = HaveF = HavePfe = 0;
+	HaveC = HaveL = HaveR = HaveM = HaveS = HaveF = HavePfe = HaveT = 0;
 }
 
 

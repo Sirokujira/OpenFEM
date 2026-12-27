@@ -1879,7 +1879,7 @@ static int solve_one(FILE *fp_log)
 // ヘッダと行は**同じ列構成**でなければならない。掃引の途中で解析が失敗して
 // Have* が変わると CSV が不揃いになるので、最初の点の構成を固定して使い、
 // 以降の点で構成が変わったらその列を空にして警告する。
-typedef struct { int c, r, f; } sweepcol_t;
+typedef struct { int c, r, f, t; } sweepcol_t;
 
 static void sweep_header(FILE *fp, sweepcol_t k)
 {
@@ -1891,6 +1891,7 @@ static void sweep_header(FILE *fp, sweepcol_t k)
 	if (k.r) for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) fprintf(fp, ",R(%d;%d)", i + 1, j + 1);
 	if (k.f) for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) fprintf(fp, ",Rf(%d;%d)", i + 1, j + 1);
 	if (k.f) for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) fprintf(fp, ",Lf(%d;%d)", i + 1, j + 1);
+	if (k.t) fprintf(fp, ",T_max [degC],T_mean [degC]");
 	fprintf(fp, "\n");
 }
 
@@ -1910,7 +1911,7 @@ static void sweep_row(FILE *fp, sweepcol_t k, FILE *fp_log)
 	const int nn = NPort * NPort;
 
 	if (((k.c != 0) != (HaveC != 0)) || ((k.r != 0) != (HaveR != 0))
-	 || ((k.f != 0) != (HaveF != 0))) {
+	 || ((k.f != 0) != (HaveF != 0)) || ((k.t != 0) != (HaveT != 0))) {
 		fprintf(fp_log, "*** warning : the available matrices changed at %.6e Hz; "
 			"those columns are left empty in %s\n", Freq, FN_sweep);
 	}
@@ -1920,6 +1921,8 @@ static void sweep_row(FILE *fp, sweepcol_t k, FILE *fp_log)
 	sweep_block(fp, k.r, HaveR, Rmat, nn);
 	sweep_block(fp, k.f, HaveF, Rfmat, nn);
 	sweep_block(fp, k.f, HaveF, Lfmat, nn);
+	sweep_block(fp, k.t, HaveT, &ThTmax, 1);
+	sweep_block(fp, k.t, HaveT, &ThTmean, 1);
 	fprintf(fp, "\n");
 }
 
@@ -2011,7 +2014,7 @@ int solve(FILE *fp_log)
 		デッドロックする (送る側と受ける側の回数は常に一致させる)。
 		*/
 		const int nn = NPort * NPort;
-		const int npk = 8 + (8 * nn);
+		const int npk = 8 + (8 * nn) + 3;		// 末尾の 3 つは熱連成の温度
 		double *packs = (double *)malloc((size_t)NFreqSweep * npk * sizeof(double));
 		memset(packs, 0, (size_t)NFreqSweep * npk * sizeof(double));
 
@@ -2029,7 +2032,7 @@ int solve(FILE *fp_log)
 					q + 1, NFreqSweep, Freq, mrank);
 				fflush(fp_log);
 				field_free();
-				HaveC = HaveL = HaveR = HaveM = HaveF = 0;
+				HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = 0;
 				perr = solve_one(fp_log);
 			}
 			pk[0] = perr;
@@ -2048,12 +2051,15 @@ int solve(FILE *fp_log)
 			memcpy(&pk[8 + (5 * nn)], Rfmat,  (size_t)nn * sizeof(double));
 			memcpy(&pk[8 + (6 * nn)], Lfmat,  (size_t)nn * sizeof(double));
 			memcpy(&pk[8 + (7 * nn)], Pfemat, (size_t)nn * sizeof(double));
+			pk[8 + (8 * nn)] = (HaveT != 0);
+			pk[9 + (8 * nn)] = ThTmax;
+			pk[10 + (8 * nn)] = ThTmean;
 			if (mrank != 0) mpi_send_dbl(pk, npk, 0, q);
 			if (perr) ierr = 1;
 		}
 
 		if (mrank == 0) {
-			sweepcol_t kcol = {0, 0, 0};
+			sweepcol_t kcol = {0, 0, 0, 0};
 			int nhead = 0;
 			int nfail = 0;
 			for (int q = 0; q < NFreqSweep; q++) {
@@ -2097,10 +2103,14 @@ int solve(FILE *fp_log)
 				memcpy(Rfmat,  &pk[8 + (5 * nn)], (size_t)nn * sizeof(double));
 				memcpy(Lfmat,  &pk[8 + (6 * nn)], (size_t)nn * sizeof(double));
 				memcpy(Pfemat, &pk[8 + (7 * nn)], (size_t)nn * sizeof(double));
+				HaveT = (pk[8 + (8 * nn)] != 0);
+				ThTmax = pk[9 + (8 * nn)];
+				ThTmean = pk[10 + (8 * nn)];
 				if (!nhead) {
 					kcol.c = (HaveC != 0);
 					kcol.r = (HaveR != 0);
 					kcol.f = (HaveF != 0);
+			kcol.t = (HaveT != 0);
 					sweep_header(fp, kcol);
 					nhead = 1;
 				}
@@ -2126,7 +2136,7 @@ int solve(FILE *fp_log)
 		return ierr;
 	}
 
-	sweepcol_t kcol = {0, 0, 0};
+	sweepcol_t kcol = {0, 0, 0, 0};
 	int nhead = 0;
 	for (int q = 0; q < NFreqSweep; q++) {
 		Freq = FreqSweep[q];
@@ -2142,7 +2152,7 @@ int solve(FILE *fp_log)
 		// 各点で溜め直す (場は最後の周波数のものだけ残す)。
 		// HaveS は setup() が 1 度だけ設定する DC 直列抵抗なので消さない
 		field_free();
-		HaveC = HaveL = HaveR = HaveM = HaveF = 0;
+		HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = 0;
 
 		ierr = solve_one(fp_log);
 		if (ierr) break;
@@ -2151,6 +2161,7 @@ int solve(FILE *fp_log)
 			kcol.c = (HaveC != 0);
 			kcol.r = (HaveR != 0);
 			kcol.f = (HaveF != 0);
+			kcol.t = (HaveT != 0);
 			sweep_header(fp, kcol);
 			nhead = 1;
 		}
@@ -2191,6 +2202,14 @@ V' は導体 1 で s (縮尺)、基準導体 0 で 0。被積分関数は λ の
 // 交流の発熱の非線形 (B-H) : 要素ごとの ν と Anderson の作業域。熱連成の回をまたいで持ち越す (最初の呼び出しで作る)
 static double *H2Nu, *H2Aay, *H2Aaf, *H2Aayp, *H2Aafp, *H2Aady, *H2Aadf, *H2Bvr, *H2Bvi;
 static int H2NlTotal;
+
+
+// 熱連成が終わるたびに捨てる。残すと周波数掃引の次の点が前の周波数の ν から始まり、単独の実行と一致しなくなる
+void eddy2d_heat_close(void)
+{
+	free(H2Nu); free(H2Aay); free(H2Aaf); free(H2Aayp); free(H2Aafp); free(H2Aady); free(H2Aadf); free(H2Bvr); free(H2Bvi);
+	H2Nu = H2Aay = H2Aaf = H2Aayp = H2Aafp = H2Aady = H2Aadf = H2Bvr = H2Bvi = NULL;
+}
 
 
 int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f,

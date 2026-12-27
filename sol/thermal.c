@@ -2924,6 +2924,9 @@ static int th_steady(FILE *fp_log, crs_t *A, crs_t *B, const double *b0,
 			"to heat sinks = %.12e, to convection = %.12e, to radiation = %.12e [W]\n",
 			pterm, ptot, qsink, qconv, qrad);
 		*gport = g;
+		ThTmax = tmax;
+		ThTmean = th_tmean(tcell, scell);
+		HaveT = 1;
 
 		if (FieldOut) {
 			if (!th_ac()) {
@@ -3160,6 +3163,7 @@ int solve_thermal(FILE *fp_log, double *gport, double *xport)
 		else if (prtet) eddy3d_pr_heat_close();
 		else eddy3d_heat_close();
 	}
+	else eddy2d_heat_close();
 	*xport = ThX;
 	fflush(fp_log);
 

@@ -1425,6 +1425,20 @@ else
 			echo "  np = 2 differs from the serial F sweep -> NG" >&2
 			status=1
 		fi
+		# 非線形 (B-H) と交流の発熱の掃引 (反復の状態を持つ点を rank に配る。発熱は pack の末尾の温度も通る)
+		cp "$SRC/plate2d.msh" "$WORK/"
+		sed 's/^frequency = .*/frequencysweep = 1e3 1e5 1e6/' "$SRC/plate_line_bh_ac.ofe" > "$WORK/mfsb.ofe"
+		sed 's/^frequency = .*/frequencysweep = 1e2 1e4 1e5/' "$SRC/thermal_f2d.ofe" > "$WORK/mfst.ofe"
+		for c in mfsb mfst; do
+			rm -f "$WORK/ofe_sweep.csv" "$WORK/mpi_refb.csv"
+			(cd "$WORK" && "$OFE" -n 1 $c.ofe > /dev/null 2>&1 && mv ofe_sweep.csv mpi_refb.csv) || true
+			(cd "$WORK" && mpirun -np 2 "$OFE" -n 1 $c.ofe > /dev/null 2>&1) || true
+			if [ -s "$WORK/mpi_refb.csv" ] && cmp -s "$WORK/mpi_refb.csv" "$WORK/ofe_sweep.csv"; then
+				echo "  np = 2 gives a byte-identical sweep ($c : B-H / AC heating) : OK"
+			else
+				echo "  np = 2 differs from the serial sweep ($c) -> NG" >&2; status=1
+			fi
+		done
 		# HDF5 も有効なビルドなら、系列 (ofe_series.h5) の内容一致も見る。
 		# ファイルの cmp はオブジェクトヘッダのタイムスタンプで揺れるので
 		# h5dump の内容で比べる
@@ -2480,7 +2494,6 @@ nf_reject() {	# nf_reject <ラベル> <awk の置換> <理由>
 	fi
 }
 nf_reject "nonlinear F with two ports" '/^conductor = 1/{print; print "conductor = 2 1 0.4e-3 0.6e-3 0.12e-3 0.18e-3 0 1e-4"; print "conductorsigma = 2 5.8e7"; next} {print}' "exactly one port"
-nf_reject "nonlinear F with a frequency sweep" '/^frequency/{print "frequencysweep = 1e3 1e4"; next} {print}' "cannot be combined with frequencysweep"
 nf_reject "nonlinear F with per-axis B-H curves" '/^bh = 2 100 /{print "bh = 2 x 100 0.5"; print "bh = 2 y 100 0.5"; print "bh = 2 z 100 0.5"; next} /^bh/{next} {print}' "isotropic bh curves only"
 
 # 鉄損 (Bertotti の損失分離)。板間を積層鉄心で埋めた平行平板線路で、
@@ -2937,7 +2950,6 @@ na_reject() {	# na_reject <ラベル> <awk の置換> <理由>
 		echo "  *** it was rejected for a different reason than: $3" >&2; status=1
 	fi
 }
-na_reject "nonlinear A with a frequency sweep" '/^frequency/{print "frequencysweep = 1e2 1e3"; next} {print}' "cannot be combined with frequencysweep"
 na_reject "nonlinear A with per-axis B-H curves" '/^bh = 3 100 /{print "bh = 3 x 100 0.5"; print "bh = 3 y 100 0.5"; print "bh = 3 z 100 0.5"; next} /^bh/{next} {print}' "isotropic bh curves only"
 
 # ---- 電気-熱連成 (thermal) ----
@@ -5060,8 +5072,9 @@ tacd_run tacd_in.ofe 1
 compare "AC heating, order-6 hexahedra, alpha = 0, direct : R == the 1-D exact solution [ohm]" "$(th_r)" "$(awk -v f=1e5 -f "$SRC/bar_eddy_z.awk" | awk '{print $1}')" 1e-6
 th_energy "AC heating, order-6 hexahedra, direct"
 # (4) 弾くべき入力
-awk '/^frequency/{print "frequencysweep = 1e4 1e5"; next} {print}' "$SRC/thermal_ac.ofe" > "$WORK/tacx_sw.ofe"
-th_reject "AC heating with frequencysweep" tacx_sw.ofe "cannot be combined with frequencysweep"
+# (定常の掃引は解く : [frequencysweep + bh / thermal]。過渡解析との併用だけ弾く)
+awk '/^frequency/{print "frequencysweep = 1e4 1e5"; next} /^thermal/{print; print "heatcap = 2 3.4e6"; print "transient = 1e-3 2"; next} {print}' "$SRC/thermal_ac.ofe" > "$WORK/tacx_sw.ofe"
+th_reject "transient AC heating with frequencysweep" tacx_sw.ofe "thermal with transient cannot be combined with frequencysweep"
 # (非線形 (B-H) の磁性体は 1 次の辺要素なら解く : 下の (5)。2 次 / 3 次以上の辺要素と F は弾く)
 awk '/^analysis/{print "analysis = A"; print "frequency = 1e3"; next} {print}' "$SRC/thermal_bar.ofe" > "$WORK/tacx_grid.ofe"
 th_reject "AC heating on the structured grid" tacx_grid.ofe "requires an unstructured mesh"
@@ -7369,6 +7382,85 @@ else
 	echo "  order 1, gauge = 1 without awall : not rejected for the expected reason -> NG" >&2; status=1
 fi
 
+# ---- 周波数掃引 + 非線形 (B-H) / 交流の発熱 ----
+#
+# どちらも反復の状態 (ν・Anderson の履歴・温度) を持つので、**掃引の各点が単独の実行と印字の全桁で一致すること**を見る
+# (前の周波数の ν から始めると、同じ不動点へ別の経路で近づくので末尾の桁が変わる)。周波数の順を入れ替えた掃引でも同じ。
+# 全桁の一致を見るので 1 スレッド (OpenMP の総和の順で末尾が揺れない)。物理の検査は閉形式 : 板間の H = I/W は周波数に依らない / 層のある棒 (bar_layer.awk)
+echo "[frequencysweep + bh / thermal] every point equals a separate run"
+mkdir -p "$WORK/fs1"
+cp "$SRC/bar_air_c.msh" "$SRC/bar_air_ho2c.msh" "$SRC/bar_air_hex2.msh" "$SRC/bar_tet.msh" "$SRC/bar_tet2c.msh" "$SRC/plate2d.msh" "$WORK/fs1/"
+fs_run() {	# fs_run <名前> <入力> <frequencysweep の値> : 掃引の表を fs1/<名前>.csv に
+	sed "s/^frequency = .*/frequencysweep = $3/" "$2" > "$WORK/fs1/$1.ofe"
+	rm -f "$WORK/fs1/ofe_sweep.csv"
+	if ! (cd "$WORK/fs1" && "$OFE" -n 1 "$1.ofe" > /dev/null 2>&1); then
+		echo "  $1 : the run failed -> NG" >&2; status=1
+	fi
+	cp "$WORK/fs1/ofe_sweep.csv" "$WORK/fs1/$1.csv" 2> /dev/null || : > "$WORK/fs1/$1.csv"
+}
+fs_case() {	# fs_case <名前> <入力> <掃引の周波数> <単独で解く周波数> : 掃引の行 == 単独の実行 (rlc.csv とログの温度)
+	fs_run "$1" "$2" "$3"
+	n=0; bad=0
+	for f in $4; do
+		sed "s/^frequency = .*/frequency = $f/" "$2" > "$WORK/fs1/one.ofe"
+		rm -f "$WORK/fs1/rlc.csv" "$WORK/fs1/ofe.log"
+		(cd "$WORK/fs1" && "$OFE" -n 1 one.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1) || bad=$((bad + 1))
+		one=$(awk -F, 'FNR == 1 { fl++ } fl == 1 { if ((NF == 2) && (($1 == "Rf") || ($1 == "Lf"))) { k = $1; next }
+				if ((k != "") && ($1 == "1")) { v[k] = $2; k = "" } next }
+			/^  T_max = / { split($0, w, " "); t = sprintf(",%.8e", w[3]); for (i = 1; i in w; i++) if (w[i] == "(conductor)") t = t sprintf(",%.8e", w[i + 2]) }
+			END { printf "%.8e,%.8e%s", v["Rf"], v["Lf"], t }' "$WORK/fs1/rlc.csv" "$WORK/fs1/ofe.log")
+		row=$(awk -F, -v ff="$f" 'NR > 1 && ($1 + 0 == ff + 0) { sub(/^[^,]*,/, ""); print; exit }' "$WORK/fs1/$1.csv")
+		if [ -n "$row" ] && [ "$row" = "$one" ]; then n=$((n + 1)); else bad=$((bad + 1)); echo "    $f Hz : sweep $row / single $one"; fi
+	done
+	if [ "$bad" = 0 ] && [ "$n" -ge 1 ]; then echo "  $1 : $n sweep points == separate runs in every printed digit -> OK"
+	else echo "  $1 : $bad points differ from the separate runs -> NG" >&2; status=1; fi
+}
+# (1) F + bh、1 次元の板間 : R は空気の板間と同じ、L の差は B(I/W) だけ (周波数に依らない)
+fs_case fs_f1 "$SRC/plate_line_bh_ac.ofe" "1e3 1e5 1e6" "1e3 1e5 1e6"
+awk '/^material|^bh|^geometry|^current|^nlsolver/{next} {print}' "$SRC/plate_line_bh_ac.ofe" > "$WORK/fs1/air.in"
+fs_run fs_f1air "$WORK/fs1/air.in" "1e3 1e5 1e6"
+res=$(awk -F, 'FNR == 1 { fl++; next } fl == 1 { r[$1] = $2; l[$1] = $3; next }
+	{ d = $2 / r[$1] - 1; if (d < 0) d = -d; e = ($3 - l[$1]) / 1.9974867259e-04 - 1; if (e < 0) e = -e
+	  if (d > md) md = d; if (e > me) me = e; n++ }
+	END { printf "%s (%d points, R %.1e, L %.1e)", ((n == 3) && (md < 1e-7) && (me < 1e-6)) ? "OK" : "NG", n, md, me }' "$WORK/fs1/fs_f1air.csv" "$WORK/fs1/fs_f1.csv")
+echo "  F + bh, 1-D gap : R == air, L - L_air == (B - mu0 H) d / I at every frequency : $res"
+case "$res" in NG*) status=1 ;; esac
+# (2) F + bh、2 次元の飽和域 (Anderson の履歴が効く)。周波数の順を逆にしても同じ行
+awk '/^xmesh/{print "xmesh = 0 8 1e-3"; next}
+	/^conductor = 0/{print "conductor = 0 1 0.25e-3 0.75e-3 0 0.05e-3 0 1e-4"; next}
+	/^conductor = 1/{print "conductor = 1 1 0.25e-3 0.75e-3 0.25e-3 0.30e-3 0 1e-4"; next}
+	/^current/{print "current = 5"; next} /^nlsolver/{print "nlsolver = 100 1e-10 1.0"; next} {print}' "$SRC/plate_line_bh_ac.ofe" > "$WORK/fs1/f2.in"
+fs_case fs_f2 "$WORK/fs1/f2.in" "1e3 1e5 1e6" "1e3 1e5 1e6"
+fs_run fs_f2r "$WORK/fs1/f2.in" "1e6 1e5 1e3"
+if [ "$(tail -n +2 "$WORK/fs1/fs_f2.csv" | sort)" = "$(tail -n +2 "$WORK/fs1/fs_f2r.csv" | sort)" ] && [ "$(wc -l < "$WORK/fs1/fs_f2r.csv")" -eq 4 ]; then
+	echo "  F + bh : the sweep in the reverse order gives the same rows -> OK"
+else echo "  F + bh : the order of the frequencies changes the answer -> NG" >&2; status=1; fi
+# (3) A + bh : 1 次 / 2 次の四面体、2 次の六面体 (3 つの経路)。2 次の四面体は閉形式とも比べる
+for m in bar_air_c bar_air_ho2c bar_air_hex2; do sed "s/^mesh = .*/mesh = $m.msh/" "$SRC/bar_air_bh.ofe" > "$WORK/fs1/$m.in"; done
+fs_case fs_a1 "$WORK/fs1/bar_air_c.in" "1e2 5e3 2e4" "1e2 5e3 2e4"
+fs_case fs_a2 "$WORK/fs1/bar_air_ho2c.in" "1e2 5e3 2e4" "2e4"
+fs_case fs_ah "$WORK/fs1/bar_air_hex2.in" "1e2 2e4" "2e4"
+for f in 1e2 5e3 2e4; do
+	set -- $(awk -v f=$f -v mode=nl -v I=200 -f "$SRC/bar_layer.awk")
+	row=$(awk -F, -v ff=$f 'NR > 1 && ($1 + 0 == ff + 0) { print $2, $3 }' "$WORK/fs1/fs_a2.csv")
+	compare "A + bh, order-2 tetrahedra, sweep point $f Hz == 1-D closed form : R [ohm]" "${row% *}" "$1" 4e-3
+	compare "A + bh, order-2 tetrahedra, sweep point $f Hz == 1-D closed form : L [H]" "${row#* }" "$2" 4e-3
+done
+# (4) 交流の発熱 : 温度の列 (T_max, T_mean) も単独の実行と一致。A (1 次 / 2 次の四面体、B-H の層) と F (B-H の板)
+fs_case fs_ta "$SRC/thermal_ac.ofe" "1e5 1e3" "1e3"
+sed "s/^mesh = .*/mesh = bar_tet2c.msh/" "$SRC/thermal_ac.ofe" > "$WORK/fs1/ta2.in"
+fs_case fs_ta2 "$WORK/fs1/ta2.in" "1e5 1e3" "1e3"
+awk '/^current/{next} /^analysis/{print "tempco = 2 3.9e-3 20"; print "kthermal = 2 400"; print "heatsink = 0 20"; print "heatsink = 1 20"; print "temperature = 20"; print "thermal = 200"} {print}' \
+	"$WORK/fs1/bar_air_c.in" > "$WORK/fs1/tab.in"
+fs_case fs_tab "$WORK/fs1/tab.in" "1e2 5e3 2e4" "1e2 5e3 2e4"
+awk '/^region = 10 3/{print; print "bh = 3 100 0.5"; print "bh = 3 1000 1.0"; print "bh = 3 10000 1.2"; next}
+	/^thermal/{print "thermal = 4.5 200 1e-6"; next} /^analysis/{print "nlsolver = 100 1e-6 1.0"} {print}' "$SRC/thermal_f2d.ofe" > "$WORK/fs1/tfb.in"
+fs_case fs_tfb "$WORK/fs1/tfb.in" "1e2 1e3 1e4" "1e2 1e3 1e4"
+if [ "$(head -1 "$WORK/fs1/fs_tfb.csv")" = "frequency [Hz],Rf(1;1),Lf(1;1),T_max [degC],T_mean [degC]" ] \
+	&& [ "$(head -1 "$WORK/fs1/fs_f1.csv")" = "frequency [Hz],Rf(1;1),Lf(1;1)" ]; then
+	echo "  the temperature columns are written with thermal and only then -> OK"
+else echo "  header of ofe_sweep.csv is wrong -> NG" >&2; status=1; fi
+
 # ---- 1 刻みで深い飽和まで進む J-A (断面 2 次元の電流掃引 / 過渡解析、3 次元の A) ----
 #
 # 以前は cosh / sinh の桁あふれで NaN になるか、B の等分割が飽和の膝をまたいで H が 100 倍ずれ、固定点が往復して
@@ -8080,6 +8172,16 @@ case "$h5msg" in
 	h5v /sweep/frequency > "$WORK/h5f.txt"
 	awk -F, 'NR > 1 { print $1 }' "$WORK/ofe_sweep.csv" > "$WORK/csvf.txt"
 	same_nums "sweep frequency == ofe_sweep.csv" "$WORK/h5f.txt" "$WORK/csvf.txt"
+	# 交流の発熱の掃引 : 温度の列 (/sweep/T_max, T_mean) も csv と一致
+	cp "$SRC/plate2d.msh" "$WORK/"
+	sed 's/^frequency = .*/frequencysweep = 1e2 1e4 1e5/; s/^analysis = /hdf5 = 1\nanalysis = /' "$SRC/thermal_f2d.ofe" > "$WORK/h5st.ofe"
+	(cd "$WORK" && "$OFE" -n 2 h5st.ofe > /dev/null)
+	for c in "T_max 4" "T_mean 5"; do
+		h5v "/sweep/${c% *}" > "$WORK/h5f.txt"
+		awk -F, -v k="${c#* }" 'NR > 1 { print $k }' "$WORK/ofe_sweep.csv" > "$WORK/csvf.txt"
+		same_nums "AC heating sweep ${c% *} == ofe_sweep.csv" "$WORK/h5f.txt" "$WORK/csvf.txt"
+	done
+	(cd "$WORK" && "$OFE" -n 2 h5sw.ofe > /dev/null)
 	# 行列は 1 ポートなので (点数 x 1 x 1)。csv の列と 1 対 1 に並ぶ
 	q=2
 	for m in C G R; do

@@ -473,6 +473,10 @@ int h5_add_sweep(double freq)
 	ierr |= add_mat(Gsweep, "M",  HaveM, Mmat,  (pul ? "H/m" : "H"));
 	ierr |= add_mat(Gsweep, "Rf", HaveF, Rfmat, (pul ? "ohm/m" : "ohm"));
 	ierr |= add_mat(Gsweep, "Lf", HaveF, Lfmat, (pul ? "H/m" : "H"));
+	if (HaveT) {
+		ierr |= append_row(Gsweep, "T_max", H5T_NATIVE_DOUBLE, &ThTmax, 0, &d1, "degC");
+		ierr |= append_row(Gsweep, "T_mean", H5T_NATIVE_DOUBLE, &ThTmean, 0, &d1, "degC");
+	}
 	NptSweep++;
 
 	return ierr;

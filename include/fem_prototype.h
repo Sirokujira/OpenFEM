@@ -81,6 +81,7 @@ int tri_ja_nip(void);
 void assemble_ja_tri_matrix(crs_t *);
 int tri_ja_stride(void);
 int tri_ja_ip(int, int, int32_t [TRI_NMAX], double [TRI_NMAX][2], double *, double [2]);
+void eddy2d_heat_close(void);
 int eddy2d_heat_solve(FILE *, const double *, double, double *, double *, double *, int);
 double tri6_area(int);
 int tri_grad_center(int, double [TRI_NMAX][2], int *);

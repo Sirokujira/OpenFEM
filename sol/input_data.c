@@ -300,11 +300,6 @@ static int mag_nl_checks(void)
 					return 1;
 				}
 			}
-			if (NFreqSweep > 0) {
-				printf("%s\n", "*** a nonlinear (bh) analysis F cannot be combined with "
-					"frequencysweep (solve each frequency separately)");
-				return 1;
-			}
 		}
 		if (NPort != 1) {
 			printf("%s\n", "*** a nonlinear (bh) model requires exactly one port "
@@ -1790,11 +1785,12 @@ int input_data(FILE *fp)
 				"frequencysweep");
 			return 1;
 		}
-		// 交流の発熱 : 周波数は 1 点 (温度場はその周波数での釣り合い)。非線形 (B-H) は熱連成の各回の σ(T) で
+		// 交流の発熱 : 温度場はその周波数での釣り合い (掃引なら点ごと)。非線形 (B-H) は熱連成の各回の σ(T) で
 		// 実効磁気抵抗率の反復を収束するまで解く (入れ子。前の回の ν から始める)。J-A は弾く
 		if ((Analysis == ANALYSIS_A) || (Analysis == ANALYSIS_F)) {
-			if (NFreqSweep > 0) {
-				printf("%s\n", "*** thermal with analysis A / F cannot be combined with "
+			// 掃引は各点で熱連成を初めから解く (定常だけ。過渡は時系列のファイルが点ごとに要る)
+			if ((NFreqSweep > 0) && TransientOn) {
+				printf("%s\n", "*** thermal with transient cannot be combined with "
 					"frequencysweep (solve each frequency separately)");
 				return 1;
 			}
@@ -2132,11 +2128,6 @@ int input_data(FILE *fp)
 			if (nl3 && (NPort != 1)) {
 				printf("%s\n", "*** a nonlinear (bh) model requires exactly one port "
 					"(superposition does not hold)");
-				return 1;
-			}
-			if (nl3 && (NFreqSweep > 0)) {
-				printf("%s\n", "*** a nonlinear (bh) analysis A cannot be combined with "
-					"frequencysweep (solve each frequency separately)");
 				return 1;
 			}
 		}
