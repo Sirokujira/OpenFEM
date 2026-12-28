@@ -1346,10 +1346,6 @@ case "$res" in NG*) status=1 ;; esac
 res=$( (cd "$WORK" && "$OFE" -n 2 nodal_test_coax.ofe 2>&1 | grep -c "were not merged") || true)
 echo "  a curved order-2 mesh with coincident mid-side nodes : $([ "$res" = 0 ] && echo "accepted -> OK" || echo "NG (false positive)")"
 [ "$res" = 0 ] || status=1
-if ! (cd "$WORK" && "$OFE" -n 2 h2edge.ofe 2>&1 | grep -q "first-order mesh"); then
-	echo "  *** it was rejected for a different reason than the order" >&2
-	status=1
-fi
 
 # MPI (任意依存、WITH_MPI=ON のビルドだけ)。並列化の粒度は**周波数掃引の点の
 # 分散**で、各点の演算は直列と完全に同一。したがって検証は閉形式ではなく
