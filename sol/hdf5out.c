@@ -477,6 +477,13 @@ int h5_add_sweep(double freq)
 		ierr |= append_row(Gsweep, "T_max", H5T_NATIVE_DOUBLE, &ThTmax, 0, &d1, "degC");
 		ierr |= append_row(Gsweep, "T_mean", H5T_NATIVE_DOUBLE, &ThTmean, 0, &d1, "degC");
 	}
+	if (HavePfe) {
+		// 鉄損は駆動ポートごとの値 (Pfemat の対角) : [point][port]
+		double pfe[MAXPORT];
+		hsize_t dp = (hsize_t)NPort;
+		for (int i = 0; i < NPort; i++) pfe[i] = Pfemat[(i * NPort) + i];
+		ierr |= append_row(Gsweep, "Pfe", H5T_NATIVE_DOUBLE, pfe, 1, &dp, (pul ? "W/m" : "W"));
+	}
 	NptSweep++;
 
 	return ierr;

@@ -66,8 +66,60 @@ static double cnorm(const double *ar, const double *ai, int n)
 }
 
 
+// 続けて解いた COCG の反復回数の集計 (反復解法だけ)。前の解から始める処理が働いているかどうかは
+// 答えに出ない (遅くなるだけ) ので、最初の 1 回と全体の平均をログに出して検査で見る
+static int64_t CgTotal;
+static int CgSolves, CgFirst, CgWarm;
+
+void cocg_count_reset(void)
+{
+	CgTotal = 0;
+	CgSolves = CgFirst = CgWarm = 0;
+}
+
+void cocg_count_log(FILE *fp_log)
+{
+	if (CgSolves < 2) return;
+	fprintf(fp_log, "  COCG : %d solves, %d iterations in the first, %.1f on average%s\n",
+		CgSolves, CgFirst, (double)CgTotal / CgSolves, (CgWarm ? " (warm start)" : ""));
+}
+
+
+// 前の解から反復を始めるための準備 : 端子電流に合わせて s 倍した解 x を励振電圧の尺度に戻し、
+// Dirichlet の成分 (持ち上げ x_D が別に持つ) を 0 にする
+static void cocg_unscale(int n, double sr, double si, double *xr, double *xi, const unsigned char *fix)
+{
+	int i;
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+	for (i = 0; i < n; i++) {
+		if (fix[i]) xr[i] = xi[i] = 0;
+		else {
+			const double ar = xr[i], ai = xi[i];
+			cdiv(ar, ai, sr, si, &xr[i], &xi[i]);
+		}
+	}
+}
+
+
 int solver_cocg(const crs_t *K, const crs_t *M, double omega,
 	const double *br, const double *bi, double *xr, double *xi,
+	const unsigned char *fix, int maxiter, int nout, double converg,
+	FILE *fp_log, const char *label)
+{
+	return solver_cocg_from(K, M, omega, br, bi, xr, xi, 0, fix, maxiter, nout, converg, fp_log, label);
+}
+
+
+// warm = 1 : xr / xi に入っている値を初期値にする (fix の成分は 0 であること)。温度や ν の反復のように、
+// 少しだけ違う系を続けて解くときに使う。収束の判定は 0 から始めるときと同じ |r| / |b| なので精度は変わらない。
+// 直接解法は初期値を使わない。
+// **実効磁気抵抗率 (B-H) の反復には使わないこと** : 0 から始めると打ち切りの誤差が毎回ほぼ同じで ν の差から
+// 打ち消し合うが、前の解から始めると誤差が履歴に依って揺れ、dν/ν が内側の許容の数百倍で止まる
+// (bar_air_bh で 38 回 -> 100 回でも終わらない、実測)
+int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
+	const double *br, const double *bi, double *xr, double *xi, int warm,
 	const unsigned char *fix, int maxiter, int nout, double converg,
 	FILE *fp_log, const char *label)
 {
@@ -117,13 +169,45 @@ int solver_cocg(const crs_t *K, const crs_t *M, double omega,
 #pragma omp parallel for
 #endif
 	for (i = 0; i < n; i++) {
-		xr[i] = xi[i] = 0;
+		if (!warm) xr[i] = xi[i] = 0;
 		rr[i] = br[i];
 		ri[i] = bi[i];
 	}
 
 	const double bnorm = cnorm(br, bi, n);
-	if (bnorm <= 0) {
+	int done = 0;
+	if (warm && (bnorm > 0)) {
+		// r = b - A x0。0 から始めるより悪い初期値は捨てる
+		crs_spmv_c(K, M, omega, xr, xi, qr, qi, fix, w1, w2, w3, w4);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+		for (i = 0; i < n; i++) {
+			rr[i] = br[i] - qr[i];
+			ri[i] = bi[i] - qi[i];
+		}
+		const double r0 = cnorm(rr, ri, n);
+		if (!(r0 < bnorm)) {
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+			for (i = 0; i < n; i++) {
+				xr[i] = xi[i] = 0;
+				rr[i] = br[i];
+				ri[i] = bi[i];
+			}
+		}
+		else if (r0 < (converg * bnorm)) {
+			if (fp_log != NULL) {
+				fprintf(fp_log, "  %-10s %8d %13.5e %s\n", label, 0, r0 / bnorm, "converged");
+				fflush(fp_log);
+			}
+			done = 1;
+			CgSolves++;
+		}
+	}
+	if ((bnorm <= 0) || done) {
+		if (bnorm <= 0) for (i = 0; i < n; i++) xr[i] = xi[i] = 0;
 		free(rr); free(ri); free(pr); free(pi); free(qr); free(qi);
 		free(zr); free(zi); free(dr); free(di);
 		free(w1); free(w2); free(w3); free(w4);
@@ -211,5 +295,29 @@ int solver_cocg(const crs_t *K, const crs_t *M, double omega,
 	free(zr); free(zi); free(dr); free(di);
 	free(w1); free(w2); free(w3); free(w4);
 
+	if (CgSolves == 0) CgFirst = iter;
+	CgSolves++;
+	CgTotal += iter;
+
 	return (converged ? iter : -iter);
+}
+
+
+// 熱連成の反復の 2 回目以降 : 前の解 (端子電流に合わせて wsr + j wsi 倍してある) から解く。
+// 0 から始めるときと違って打ち切りの誤差が履歴に依って揺れ、R の差で打ち消し合わない。内側の許容を熱の許容
+// (ThermalTol) より 1 桁小さくしておかないと dR/R がその揺れで止まり、「熱暴走」と誤って止まる
+// (既定の 1e-9 / 1e-10、10 MHz・940 A で 26 回 -> 200 回でも終わらない、実測)。
+// 下限は 1e-12 (丸めで届かない許容を求めない)。それでも収束しなければ従来どおり 0 から Solver.converg で解き直す
+int solver_cocg_warm(const crs_t *K, const crs_t *M, const double *br, const double *bi,
+	double *xr, double *xi, double wsr, double wsi, const unsigned char *fix, FILE *fp_log, const char *label)
+{
+	double tol = 0.1 * ThermalTol;
+	if (tol < 1e-12) tol = 1e-12;
+	if (tol > Solver.converg) tol = Solver.converg;
+	cocg_unscale((int)K->n, wsr, wsi, xr, xi, fix);
+	CgWarm = 1;
+	const int iter = solver_cocg_from(K, M, 1.0, br, bi, xr, xi, 1, fix,
+		Solver.maxiter, Solver.nout, tol, fp_log, label);
+	if (iter >= 0) return iter;
+	return solver_cocg(K, M, 1.0, br, bi, xr, xi, fix, Solver.maxiter, Solver.nout, Solver.converg, fp_log, label);
 }

@@ -815,6 +815,39 @@ int ja_present(void)
 	return 0;
 }
 
+// x が直線探索の最後の試行 *xe (状態を作った点) とビット単位で同じか。同じなら呼び出し側は JaReuse = 1 で評価して、積分済みの
+// H, M と JaCoarse / JaHfail をそのまま使う。違う点・違う刻みの状態を使わないように *xe は毎回捨てる
+int ja_same_state(const double *x, const double **xe, int n)
+{
+	if (*xe == NULL) return 0;
+	const int same = (memcmp(x, *xe, (size_t)n * sizeof(double)) == 0);
+	*xe = NULL;
+	JaNeval++;
+	if (same) JaNreuse++;
+	return same;
+}
+
+// 省いた積分の数。答えには出ない高速化なので、働いていることをログで見る
+void ja_reuse_log(FILE *fp_log)
+{
+	if (JaNzero > 0) {
+		fprintf(fp_log, "  J-A : %lld point evaluations with no change of B needed no integration\n", (long long)JaNzero);
+	}
+	if (JaNeval > 0) {
+		fprintf(fp_log, "  J-A / B-H : %lld of %lld evaluations after a line search reused its state\n",
+			(long long)JaNreuse, (long long)JaNeval);
+	}
+}
+
+// ΔB = 0 の点 (θ = 1 の各刻みの最初の評価) : 等分割の増分は全て 0 なので H, M は始めの値のまま
+static void ja_zero_count(void)
+{
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+	JaNzero++;
+}
+
 static void ja_coarse_count(void)
 {
 #ifdef _OPENMP
@@ -848,11 +881,17 @@ void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
 
 	double h = h0, m = m0;
 	int coarse = 0;
-	if (JaHstep) {
+	const int still = (!JaHstep && (db == 0));
+	if (still) ja_zero_count();
+	if (JaHstep && JaReuse) {
+		h = *hout;
+		m = *mout;
+	}
+	else if (JaHstep) {
 		const double dbt = b - b0;
 		ja_hpath(ja, 1, ja_chi_sc, &h, &m, &dbt);
 	}
-	for (int s = 0; !JaHstep && (s < nsub); s++) {
+	for (int s = 0; !JaHstep && !still && (s < nsub); s++) {
 		const double chi1 = ja_dmdh(ja, h, m, delta);
 		const double f1h = 1 / (MU0 * (1 + chi1));
 		const double f1m = chi1 / (MU0 * (1 + chi1));
@@ -1137,11 +1176,16 @@ void ja_eval_vec(const ja_t *ja, const double b0[2], const double h0[2], const d
 
 	double h[2] = {h0[0], h0[1]}, m[2] = {m0[0], m0[1]};
 	int coarse = 0;
-	if (JaHstep) {
+	const int still = (!JaHstep && (db[0] == 0) && (db[1] == 0));
+	if (still) ja_zero_count();
+	if (JaHstep && JaReuse) {
+		for (int i = 0; i < 2; i++) { h[i] = hout[i]; m[i] = mout[i]; }
+	}
+	else if (JaHstep) {
 		const double dbt[2] = {b[0] - b0[0], b[1] - b0[1]};
 		ja_hpath(ja, 2, ja_chi_v2, h, m, dbt);
 	}
-	for (int s = 0; !JaHstep && (s < nsub); s++) {
+	for (int s = 0; !JaHstep && !still && (s < nsub); s++) {
 		double c1[2][2], n1[2][2], c2[2][2], n2[2][2];
 		ja_chi_vec(ja, h, m, dd, c1);
 		ja_dhdb_vec(c1, n1);
@@ -1342,7 +1386,8 @@ static double ja_symmax3(const double a[3][3])
 
 // 状態 (b0, h0, m0) から b まで積分して H, M と、行列に使う微分磁気抵抗率のテンソル
 // ns (xx yy zz xy yz zx の並び、dH/dB の対称部分、正定値) を返す。
-// dref は db = 0 のときの駆動の向き (ja_eval_vec と同じ)
+// dref は db = 0 のときの駆動の向き (ja_eval_vec と同じ)。JaHstep で JaReuse = 1 なら hout, mout は積分済みの値を入れて呼ぶ
+// (ja_eval / ja_eval_vec も同じ)
 void ja_eval_vec3(const ja_t *ja, const double b0[3], const double h0[3], const double m0[3],
 	const double b[3], const double dref[3], double hout[3], double mout[3], double ns[6])
 {
@@ -1356,11 +1401,16 @@ void ja_eval_vec3(const ja_t *ja, const double b0[3], const double h0[3], const 
 	double h[3], m[3];
 	for (int i = 0; i < 3; i++) { h[i] = h0[i]; m[i] = m0[i]; }
 	int coarse = 0;
-	if (JaHstep) {
+	const int still = (!JaHstep && (db[0] == 0) && (db[1] == 0) && (db[2] == 0));
+	if (still) ja_zero_count();
+	if (JaHstep && JaReuse) {
+		for (int i = 0; i < 3; i++) { h[i] = hout[i]; m[i] = mout[i]; }
+	}
+	else if (JaHstep) {
 		const double dbt[3] = {b[0] - b0[0], b[1] - b0[1], b[2] - b0[2]};
 		ja_hpath(ja, 3, ja_chi_vec3, h, m, dbt);
 	}
-	for (int s = 0; !JaHstep && (s < nsub); s++) {
+	for (int s = 0; !JaHstep && !still && (s < nsub); s++) {
 		double c1[3][3], n1[3][3], c2[3][3], n2[3][3], dh1[3], dm1[3], hp[3], mp[3], dh2[3], dm2[3];
 		ja_chi_vec3(ja, h, m, dd, c1);
 		ja_dhdb_vec3(c1, n1);
@@ -1627,10 +1677,14 @@ void ja_commit(int64_t ncell)
 // ヒステリシスでは ν = H/B が負になり得る (第 2 象限) ため、行列には
 // 常に正の微分磁気抵抗率 dH/dB を使い、残差側だけで正確な H を扱う。
 // 反復中の状態は JaBn / JaMn に書き、収束後に JaB / JaM へ確定させる。
+// JaReuse = 1 なら同じ az で評価済み : 等分割の積分は傾きまで揃っているので何もせず、H の刻みの積分は傾きだけを足す
 void assemble_ja(const double *az, double *res, double *nucell)
 {
-	JaCoarse = 0;
-	JaHfail = 0;
+	if (JaReuse && !JaHstep) return;
+	if (!JaReuse) {
+		JaCoarse = 0;
+		JaHfail = 0;
+	}
 	if (MeshMode && (MeshDim == 2)) {
 		assemble_ja_tri(az, res, nucell);
 		return;
@@ -1714,7 +1768,7 @@ void assemble_ja(const double *az, double *res, double *nucell)
 					// 基準の向き (勾配の向き dir を B の向きに回したもの)。スカラーの符号付き B と同じ射影
 					const double *dg = (haved ? dir : &JaDn[id * 3]);
 					double dref[2] = {dg[iq], -dg[ip]};
-					double hv[2], mv[2], ns[2][2];
+					double hv[2] = {JaVHn[(id * 2) + 0], JaVHn[(id * 2) + 1]}, mv[2] = {JaVMn[(id * 2) + 0], JaVMn[(id * 2) + 1]}, ns[2][2];
 					ja_eval_vec(&mt->ja, &JaVB[id * 2], &JaVH[id * 2], &JaVM[id * 2], bv, dref, hv, mv, ns);
 					// 行列のテンソル (∇A の基底) : c_pp = N_qq、c_qq = N_pp、c_pq = −N_pq (B = (∂A/∂q, −∂A/∂p))
 					const double nmax = ja_symmax(ns);
@@ -1738,7 +1792,7 @@ void assemble_ja(const double *az, double *res, double *nucell)
 					nusum += nus;
 					continue;
 				}
-				double h, m, dhdb;
+				double h = JaHn[id], m = JaMn[id], dhdb;		// JaReuse のときは積分済みの値
 				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb);
 				JaBn[id] = bs;
 				JaHn[id] = h;
@@ -1909,7 +1963,7 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 					const double bv[2] = {gr[1], -gr[0]};
 					const double *dg = (haved ? dir : &JaDn[id * 3]);
 					double dref[2] = {dg[1], -dg[0]};
-					double hv[2], mv[2], ns[2][2];
+					double hv[2] = {JaVHn[(id * 2) + 0], JaVHn[(id * 2) + 1]}, mv[2] = {JaVMn[(id * 2) + 0], JaVMn[(id * 2) + 1]}, ns[2][2];
 					ja_eval_vec(&mt->ja, &JaVB[id * 2], &JaVH[id * 2], &JaVM[id * 2], bv, dref, hv, mv, ns);
 					const double nmax = ja_symmax(ns);
 					ten[ip] = ns[1][1];
@@ -1932,7 +1986,7 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 					for (int d = 0; d < 6; d++) JqTen[((((int64_t)e * nip) + qp) * 6) + d] = ten[d];
 					continue;
 				}
-				double h, m, dhdb;
+				double h = JaHn[id], m = JaMn[id], dhdb;		// JaReuse のときは積分済みの値
 				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb);
 				JaBn[id] = bs;
 				JaHn[id] = h;

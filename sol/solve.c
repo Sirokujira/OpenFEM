@@ -381,12 +381,14 @@ typedef struct {
 	const int *comp;
 	int ncomp;
 	double dt;
+	const double *xe;		// 最後に評価した点 (line_search の作業配列、NULL は無し)
 } ja2d_ctx_t;
 
 static double ja2d_resid(void *ctx, const double *x, double *r)
 {
 	ja2d_ctx_t *c = (ja2d_ctx_t *)ctx;
 	assemble_ja(x, c->res, c->nucell);
+	c->xe = x;
 	if (c->Ms != NULL) {
 		for (int i = 0; i < c->n; i++) c->da[i] = x[i] - c->aold[i];
 		mt_meff(c->Ms, c->mv, c->comp, c->sk, c->dk, c->ncomp, c->da, c->w);
@@ -500,7 +502,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 	double *w = (double *)malloc((size_t)n * sizeof(double));
 	double *abest = (double *)malloc((size_t)n * sizeof(double));
 	double *lsw = (double *)malloc(3 * (size_t)n * sizeof(double));		// 直線探索の作業配列と右辺
-	ja2d_ctx_t ctx = {n, &lsw[2 * (size_t)n], fix, res, nucell, ((nsigc > 0) ? &Ms : NULL), mv, sk, aold, dk, da, w, comp, ncomp, dt};
+	ja2d_ctx_t ctx = {n, &lsw[2 * (size_t)n], fix, res, nucell, ((nsigc > 0) ? &Ms : NULL), mv, sk, aold, dk, da, w, comp, ncomp, dt, NULL};
 	memset(az, 0, (size_t)n * sizeof(double));
 	memset(aold, 0, (size_t)n * sizeof(double));
 
@@ -530,8 +532,12 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 		double rh2[2] = {0, 0};
 		for (int i = 0; i < n; i++) lsw[(2 * (size_t)n) + i] = fac * b1[i];
 		double rnorm = 0, rbest = 0, lrel = NlRelax, rprev1 = 0, rprev2 = 0;
+		ctx.xe = NULL;			// 前の刻みの状態は使わない (ja_commit で始めの状態が変わった)
 		for (it = 1; it <= NlMaxiter; it++) {
+			// 直線探索の最後の試行がそのまま次の Az なら、積分し直さない
+			JaReuse = ja_same_state(az, &ctx.xe, n);
 			assemble_ja(az, res, nucell);
+			JaReuse = 0;
 			for (int i = 0; i < n; i++) da[i] = az[i] - aold[i];
 			if (nsigc > 0) mt_meff(&Ms, mv, comp, sk, dk, ncomp, da, w);
 			rnorm = 0;
@@ -732,6 +738,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
 				"jasub = %d)\n", JaHcount, JaSub);
 		}
+		ja_reuse_log(fp_log);
 		if (cur != 0) {
 			Mmat[0] = lam * Curr / cur;		// 終了時刻の Λ / I
 			HaveM = 1;
@@ -874,7 +881,7 @@ static int solve_magnetostatic(FILE *fp_log)
 			const int bhon = bh_present();		// B-H 曲線の材料が混ざっていれば更新の長さを直線探索で決める (mag_transient と同じ)
 			int nonconv = 0;		// 1 : 収束しない点があった (掃引は続け、終わりに戻り値を非 0 にする)
 			double *az0 = &lsw[2 * (size_t)n];
-			ja2d_ctx_t ctx = {n, rhs, fix, res, nucell, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0};
+			ja2d_ctx_t ctx = {n, rhs, fix, res, nucell, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL};
 			memset(az, 0, n * sizeof(double));
 
 			// 残差の正規化に使う基準 (掃引中の最大電流の右辺ノルム)
@@ -971,8 +978,11 @@ static int solve_magnetostatic(FILE *fp_log)
 				long ncoarse = 0;
 				double rh2[2] = {0, 0};
 				memcpy(az0, az, (size_t)n * sizeof(double));
+				ctx.xe = NULL;			// 前の刻みの状態は使わない (mag_transient と同じ)
 				for (it = 1; it <= NlMaxiter; it++) {
+					JaReuse = ja_same_state(az, &ctx.xe, n);
 					assemble_ja(az, res, nucell);
+					JaReuse = 0;
 					rnorm = 0;
 					for (int i = 0; i < n; i++) {
 						rhs2[i] = (fix[i] ? 0 : (rhs[i] - res[i]));
@@ -1146,6 +1156,7 @@ static int solve_magnetostatic(FILE *fp_log)
 				fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
 					"jasub = %d)\n", JaHcount, JaSub);
 			}
+			ja_reuse_log(fp_log);
 			if (nonconv) ierr = 1;
 			free(lsw);
 			free(res);
@@ -1929,7 +1940,7 @@ static int solve_one(FILE *fp_log)
 // ヘッダと行は**同じ列構成**でなければならない。掃引の途中で解析が失敗して
 // Have* が変わると CSV が不揃いになるので、最初の点の構成を固定して使い、
 // 以降の点で構成が変わったらその列を空にして警告する。
-typedef struct { int c, r, f, t; } sweepcol_t;
+typedef struct { int c, r, f, t, p; } sweepcol_t;
 
 static void sweep_header(FILE *fp, sweepcol_t k)
 {
@@ -1942,6 +1953,7 @@ static void sweep_header(FILE *fp, sweepcol_t k)
 	if (k.f) for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) fprintf(fp, ",Rf(%d;%d)", i + 1, j + 1);
 	if (k.f) for (int i = 0; i < np; i++) for (int j = 0; j < np; j++) fprintf(fp, ",Lf(%d;%d)", i + 1, j + 1);
 	if (k.t) fprintf(fp, ",T_max [degC],T_mean [degC]");
+	if (k.p) for (int i = 0; i < np; i++) fprintf(fp, ",Pfe(%d)", i + 1);
 	fprintf(fp, "\n");
 }
 
@@ -1961,7 +1973,8 @@ static void sweep_row(FILE *fp, sweepcol_t k, FILE *fp_log)
 	const int nn = NPort * NPort;
 
 	if (((k.c != 0) != (HaveC != 0)) || ((k.r != 0) != (HaveR != 0))
-	 || ((k.f != 0) != (HaveF != 0)) || ((k.t != 0) != (HaveT != 0))) {
+	 || ((k.f != 0) != (HaveF != 0)) || ((k.t != 0) != (HaveT != 0))
+	 || ((k.p != 0) != (HavePfe != 0))) {
 		fprintf(fp_log, "*** warning : the available matrices changed at %.6e Hz; "
 			"those columns are left empty in %s\n", Freq, FN_sweep);
 	}
@@ -1973,6 +1986,8 @@ static void sweep_row(FILE *fp, sweepcol_t k, FILE *fp_log)
 	sweep_block(fp, k.f, HaveF, Lfmat, nn);
 	sweep_block(fp, k.t, HaveT, &ThTmax, 1);
 	sweep_block(fp, k.t, HaveT, &ThTmean, 1);
+	// 鉄損は駆動ポートごとの値 (対角だけ)
+	for (int i = 0; i < NPort; i++) sweep_block(fp, k.p, HavePfe, &Pfemat[(i * NPort) + i], 1);
 	fprintf(fp, "\n");
 }
 
@@ -2082,7 +2097,7 @@ int solve(FILE *fp_log)
 					q + 1, NFreqSweep, Freq, mrank);
 				fflush(fp_log);
 				field_free();
-				HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = 0;
+				HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = HavePfe = 0;
 				perr = solve_one(fp_log);
 			}
 			pk[0] = perr;
@@ -2109,7 +2124,7 @@ int solve(FILE *fp_log)
 		}
 
 		if (mrank == 0) {
-			sweepcol_t kcol = {0, 0, 0, 0};
+			sweepcol_t kcol = {0, 0, 0, 0, 0};
 			int nhead = 0;
 			int nfail = 0;
 			for (int q = 0; q < NFreqSweep; q++) {
@@ -2160,7 +2175,8 @@ int solve(FILE *fp_log)
 					kcol.c = (HaveC != 0);
 					kcol.r = (HaveR != 0);
 					kcol.f = (HaveF != 0);
-			kcol.t = (HaveT != 0);
+					kcol.t = (HaveT != 0);
+					kcol.p = (HavePfe != 0);
 					sweep_header(fp, kcol);
 					nhead = 1;
 				}
@@ -2186,7 +2202,7 @@ int solve(FILE *fp_log)
 		return ierr;
 	}
 
-	sweepcol_t kcol = {0, 0, 0, 0};
+	sweepcol_t kcol = {0, 0, 0, 0, 0};
 	int nhead = 0;
 	for (int q = 0; q < NFreqSweep; q++) {
 		Freq = FreqSweep[q];
@@ -2202,7 +2218,7 @@ int solve(FILE *fp_log)
 		// 各点で溜め直す (場は最後の周波数のものだけ残す)。
 		// HaveS は setup() が 1 度だけ設定する DC 直列抵抗なので消さない
 		field_free();
-		HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = 0;
+		HaveC = HaveL = HaveR = HaveM = HaveF = HaveT = HavePfe = 0;
 
 		ierr = solve_one(fp_log);
 		if (ierr) break;
@@ -2212,6 +2228,7 @@ int solve(FILE *fp_log)
 			kcol.r = (HaveR != 0);
 			kcol.f = (HaveF != 0);
 			kcol.t = (HaveT != 0);
+			kcol.p = (HavePfe != 0);
 			sweep_header(fp, kcol);
 			nhead = 1;
 		}

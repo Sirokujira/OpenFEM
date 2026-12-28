@@ -13,8 +13,8 @@ mesh / material / geometry の書式は .ofd からそのまま流用できる�
 
 #include <stdarg.h>
 
-#define MAXTOKEN (1000)
 #define INPUT_LINE (32768)		// 入力の 1 行の最大長 (電流掃引の 256 点 x 2 本が入る)
+#define MAXTOKEN (INPUT_LINE / 2)	// 1 行のトークンは 1 文字 + 区切りが最短なので、どの行も途中で切れない
 #define ARRAY_INC (1000)
 
 // 空白区切りでトークンに分解する ("str" は破壊される)
@@ -30,6 +30,67 @@ static int tokenize(char *str, const char *sep, char *token[], int maxtoken)
 
 	return n;
 }
+
+// 数値のトークンの解釈。余分な文字 ("1GHz") と有限でない値は入力エラー (atof は黙って 1 と読む)。
+// 誤りは NumLine の行を添えてその場で出し、呼び出し側には 0 を返す (input_data() が行の処理の後で NumBad を見て止まる)
+static const char *NumLine = "";
+static int NumBad = 0;
+
+static void num_error(const char *what, const char *tok)
+{
+	// 1 行につき最初の 1 件だけ
+	if (!NumBad) printf("*** invalid %s \"%.80s\" in the line : %.200s\n", what, tok, NumLine);
+	NumBad = 1;
+}
+
+static double to_d(const char *tok)
+{
+	char *e = NULL;
+	const double v = strtod(tok, &e);
+	if ((e == tok) || (*e != '\0') || !isfinite(v)) {
+		num_error("number", tok);
+		return 0;
+	}
+	return v;
+}
+
+// 整数の欄は 1e4 や 20000.0 も受け付ける (値が整数であること)
+static int to_i(const char *tok)
+{
+	char *e = NULL;
+	const double v = strtod(tok, &e);
+	if ((e == tok) || (*e != '\0') || !(fabs(v) <= INT_MAX) || (v != floor(v))) {
+		num_error("integer", tok);
+		return 0;
+	}
+	return (int)v;
+}
+
+
+// 文字列を UTF-8 の文字の途中で切らずに dst (n バイト) へ写す。戻り値 1 = 切った
+int copy_utf8(char *dst, const char *src, size_t n)
+{
+	size_t len = strlen(src);
+	const int cut = (len >= n);
+	if (cut) {
+		len = n - 1;
+		// src[len] が継続バイト (10xxxxxx) なら文字の途中
+		while ((len > 0) && (((unsigned char)src[len] & 0xC0) == 0x80)) len--;
+	}
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+	return cut;
+}
+
+
+// 形状番号 (ingeometry.c が知っているもの)。未知の番号は「どこにも無い形状」として黙って消える
+static int shape_ok(const char *key, int num, int shape)
+{
+	if ((shape == 1) || (shape == 2) || ((shape >= 11) && (shape <= 13))) return 1;
+	printf("*** %s #%d : unsupported shape number %d (1, 2, 11, 12 or 13)\n", key, num, shape);
+	return 0;
+}
+
 
 // 領域境界と分割数から節点座標を作る
 static double *mesh_expand(int nreg, const double *pos, const int *ndiv, int *ncell)
@@ -55,10 +116,10 @@ static double *mesh_expand(int nreg, const double *pos, const int *ndiv, int *nc
 }
 
 
-// 入力解釈の警告。ofe.log はまだ開いていないので溜めておき、標準出力にも出す
+// 入力解釈・セットアップの警告。溜めておいて main が ofe.log に写す。標準出力にも出す
 void input_warn(const char *fmt, ...)
 {
-	char buf[BUFSIZ];
+	char buf[INWARN_LEN];
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -67,9 +128,12 @@ void input_warn(const char *fmt, ...)
 
 	if (mpi_rank() == 0) printf("*** warning : %s\n", buf);
 	if (NInputWarn < MAXINWARN) {
-		strncpy(InputWarn[NInputWarn], buf, BUFSIZ - 1);
-		InputWarn[NInputWarn][BUFSIZ - 1] = '\0';
+		strcpy(InputWarn[NInputWarn], buf);
 		NInputWarn++;
+	}
+	else {
+		// 溢れたことをログにも残す (最後の 1 件を置き換える)
+		strcpy(InputWarn[MAXINWARN - 1], "too many warnings; the rest is on the standard output only");
 	}
 }
 
@@ -211,6 +275,83 @@ static int bh_axis_check(void)
 }
 
 
+// 鉄損 (bertotti) の行がある
+static int have_bertotti(void)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		if ((Material[m].be_kh > 0) || (Material[m].be_ke > 0) || (Material[m].be_d > 0)) return 1;
+	}
+	return 0;
+}
+
+
+// 鉄損 (bertotti) は静磁場の B と周波数が要る (構造格子と非構造格子の両方で呼ぶ)
+static int bertotti_check(void)
+{
+	if (!have_bertotti()) return 0;
+	if (!(Analysis & ANALYSIS_M)) {
+		printf("%s\n", "*** bertotti (iron loss) requires analysis M "
+			"(the peak flux density comes from the magnetostatic solution)");
+		return 1;
+	}
+	if (Freq <= 0) {
+		printf("%s\n", "*** bertotti (iron loss) requires the frequency key");
+		return 1;
+	}
+	return 0;
+}
+
+
+// L 解析は TEM 仮定 (単位長あたり) でのみ意味を持つ
+static int tline_check(void)
+{
+	// A の R(f) + L(f) と DC の R は同じ電流路。tline があると ofe_post は梯子を書き、R を並列の漏れとして入れる
+	if (Tline && (Analysis & ANALYSIS_A) && (Analysis & ANALYSIS_R)) {
+		input_warn("tline with analysis A and R : ofe_circuit.sp then holds the DC resistance in parallel "
+			"with the same current path (remove tline to get the lumped circuit)");
+	}
+	if ((Analysis & ANALYSIS_L) && !Tline) {
+		printf("%s\n", "*** analysis L requires the tline key (TEM per-unit-length)");
+		return 1;
+	}
+	return 0;
+}
+
+
+/*
+非構造格子で、選んだ解析が読まない非線形・ヒステリシスのキーを構造格子と同じく入力エラーにする
+(M / F は mag_nl_checks() が見る。A は ja を M 無しで解くので mag_nl_checks() は呼べない)
+*/
+static int mesh_nl_checks(void)
+{
+	if (Analysis & (ANALYSIS_M | ANALYSIS_F)) return 0;
+	for (int m = 0; m < NMaterial; m++) {
+		const int bh = (Material[m].nbh[0] > 0) || Material[m].bhaniso;
+		const int ja = Material[m].ja.on;
+		// E (自己検証) の分は格子の次数ごとの理由と一緒に setup() が弾く
+		if (!(Analysis & (ANALYSIS_A | ANALYSIS_E)) && (bh || ja)) {
+			printf("*** the %s key needs analysis M%s or A (material %d)\n", (bh ? "bh" : "ja"), (bh ? ", F" : ""), m);
+			return 1;
+		}
+		if (bh && ja) {
+			printf("*** material %d cannot have both bh and ja\n", m);
+			return 1;
+		}
+	}
+	if ((NSweep > 0) || (NSweep2 > 0)) {
+		printf("%s\n", "*** currentsweep / currentsweep2 need analysis M with a hysteretic (ja) material");
+		return 1;
+	}
+	if (JaVector && !(Analysis & ANALYSIS_A)) {
+		input_warn("javector has no effect without a hysteretic (ja) material");
+	}
+	if (JaProbeOn) {
+		input_warn("japrobe has no effect without analysis M (it reports the current sweep of a ja material)");
+	}
+	return 0;
+}
+
+
 /*
 磁性体の非線形 (B-H) とヒステリシス (J-A) の入力の検査。構造格子と断面 2 次元の三角形の格子 (M / F) の両方で呼ぶ
 (input_data() は非構造格子のとき途中で return するので、そこに置いた検査は三角形の格子に効かない — 単一ポート・
@@ -316,11 +457,10 @@ int input_data(FILE *fp)
 	int    nxr = 0, nyr = 0, nzr = 0;
 	int    *dxr = NULL, *dyr = NULL, *dzr = NULL;
 	double *xr = NULL, *yr = NULL, *zr = NULL;
-	char   prog[BUFSIZ];
 	// 1 行の長さは BUFSIZ に頼らない (MSVC 512 / macOS 1024 / glibc 8192 で違い、長い掃引の行が
 	// Windows と macOS でだけ黙って切れる)
 	static char strline[INPUT_LINE], strkey[INPUT_LINE], strsave[INPUT_LINE];
-	char   *token[MAXTOKEN];
+	static char *token[MAXTOKEN];
 	const char sep[] = " \t\n\r";
 	const char errfmt1[] = "*** too many %s data\n";
 	const char errfmt2[] = "*** invalid %s data\n";
@@ -329,7 +469,6 @@ int input_data(FILE *fp)
 	// 既定値 (キー省略時の動作)
 
 	strcpy(Title, "");
-	strcpy(prog, "");
 
 	NMaterial = 2;		// 0 : 真空, 1 : PEC (予約)
 	Material = (material_t *)malloc(NMaterial * sizeof(material_t));
@@ -471,19 +610,29 @@ int input_data(FILE *fp)
 		if (!strncmp(strline, "end", 3)) break;
 
 		strcpy(strsave, strline);
+		strsave[strcspn(strsave, "\r\n")] = '\0';
 
 		const int ntoken = tokenize(strline, sep, token, MAXTOKEN);
 		if (ntoken < 1) continue;
 
-		// ヘッダー以外は "key = value..." の形であること
-		if ((nline > 0) && ((ntoken < 3) || strcmp(token[1], "="))) continue;
+		// ヘッダー以外は "key = value..." の形であること ("=" の前後の空白も要る)。違う行は読み飛ばすので知らせる
+		// (空の title は書式どおりとみなす)
+		if ((nline > 0) && ((ntoken < 3) || strcmp(token[1], "="))) {
+			if ((ntoken != 2) || strcmp(token[0], "title") || strcmp(token[1], "=")) {
+				copy_utf8(strkey, strsave, 120);
+				input_warn("line ignored (not of the form \"key = value\"; spaces are needed "
+					"around \"=\") : %s", strkey);
+			}
+			continue;
+		}
 
 		strcpy(strkey, token[0]);
 		const int nval = ntoken - 2;		// 値の個数
+		NumLine = strsave;
+		NumBad = 0;
 
 		if      (nline == 0) {
-			strcpy(prog, strkey);
-			if (strcmp(prog, PROGRAM)) {
+			if (strcmp(strkey, PROGRAM)) {
 				printf("*** not %s data\n", PROGRAM);
 				return 1;
 			}
@@ -492,11 +641,12 @@ int input_data(FILE *fp)
 		else if (!strcmp(strkey, "title")) {
 			char *peq = strchr(strsave, '=');
 			if (peq != NULL) {
-				strcpy(Title, peq + 1);
 				// 前後の空白を落とす
-				char *p = Title;
+				const char *p = peq + 1;
 				while ((*p == ' ') || (*p == '\t')) p++;
-				memmove(Title, p, strlen(p) + 1);
+				if (copy_utf8(Title, p, sizeof(Title))) {
+					input_warn("title is too long and was cut to %d bytes", (int)strlen(Title));
+				}
 				size_t len = strlen(Title);
 				while ((len > 0) && (strchr(" \t\n\r", Title[len - 1]) != NULL)) {
 					Title[--len] = '\0';
@@ -511,10 +661,10 @@ int input_data(FILE *fp)
 			const int nreg = (nval - 1) / 2;
 			double *pos = (double *)malloc((nreg + 1) * sizeof(double));
 			int   *ndiv = (int *)malloc(nreg * sizeof(int));
-			pos[0] = atof(token[2]);
+			pos[0] = to_d(token[2]);
 			for (int i = 0; i < nreg; i++) {
-				ndiv[i] = atoi(token[(2 * i) + 3]);
-				pos[i + 1] = atof(token[(2 * i) + 4]);
+				ndiv[i] = to_i(token[(2 * i) + 3]);
+				pos[i + 1] = to_d(token[(2 * i) + 4]);
 				if ((ndiv[i] <= 0) || (pos[i + 1] <= pos[i])) {
 					printf(errfmt2, strkey);
 					free(pos);
@@ -532,16 +682,16 @@ int input_data(FILE *fp)
 			//  透磁率は準静的解析では使わないため無視する)
 			double epsr = 1, sigma = 0;
 			if      (nval == 2) {
-				epsr  = atof(token[2]);
-				sigma = atof(token[3]);
+				epsr  = to_d(token[2]);
+				sigma = to_d(token[3]);
 			}
 			else if (nval == 4) {
-				epsr  = atof(token[2]);
-				sigma = atof(token[3]);
+				epsr  = to_d(token[2]);
+				sigma = to_d(token[3]);
 			}
 			else if (nval == 5) {
-				epsr  = atof(token[3]);
-				sigma = atof(token[4]);
+				epsr  = to_d(token[3]);
+				sigma = to_d(token[4]);
 			}
 			else {
 				printf(errfmt3, strkey, NMaterial - 1);
@@ -601,10 +751,11 @@ int input_data(FILE *fp)
 			if (NGeometry % ARRAY_INC == 0) {
 				Geometry = (geometry_t *)realloc(Geometry, (NGeometry + ARRAY_INC) * sizeof(geometry_t));
 			}
-			Geometry[NGeometry].m     = atoi(token[2]);
-			Geometry[NGeometry].shape = atoi(token[3]);
+			Geometry[NGeometry].m     = to_i(token[2]);
+			Geometry[NGeometry].shape = to_i(token[3]);
+			if (!NumBad && !shape_ok(strkey, NGeometry + 1, Geometry[NGeometry].shape)) return 1;
 			for (int n = 0; n < 6; n++) {
-				Geometry[NGeometry].g[n] = atof(token[4 + n]);
+				Geometry[NGeometry].g[n] = to_d(token[4 + n]);
 			}
 			Geometry[NGeometry].g[6] = Geometry[NGeometry].g[7] = 0;
 			NGeometry++;
@@ -616,7 +767,7 @@ int input_data(FILE *fp)
 				return 1;
 			}
 			// id = -1 は「導体を取り消す」指定 (先に置いた導体をくり抜く)
-			const int id = atoi(token[2]);
+			const int id = to_i(token[2]);
 			if ((id < -1) || (id >= MAXPORT)) {
 				printf(errfmt3, strkey, NConductor + 1);
 				return 1;
@@ -625,9 +776,10 @@ int input_data(FILE *fp)
 				Conductor = (conductor_t *)realloc(Conductor, (NConductor + ARRAY_INC) * sizeof(conductor_t));
 			}
 			Conductor[NConductor].id    = id;
-			Conductor[NConductor].shape = atoi(token[3]);
+			Conductor[NConductor].shape = to_i(token[3]);
+			if (!NumBad && !shape_ok(strkey, NConductor + 1, Conductor[NConductor].shape)) return 1;
 			for (int n = 0; n < 6; n++) {
-				Conductor[NConductor].g[n] = atof(token[4 + n]);
+				Conductor[NConductor].g[n] = to_d(token[4 + n]);
 			}
 			Conductor[NConductor].g[6] = Conductor[NConductor].g[7] = 0;
 			if (id > NPort) NPort = id;
@@ -640,8 +792,8 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
-			const double val = atof(token[3]);
+			const int mid = to_i(token[2]);
+			const double val = to_d(token[3]);
 			if ((mid < 0) || (mid >= NMaterial) || (val < 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -685,13 +837,13 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 2) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			material_t *mt = &Material[mid];
-			const double einf = atof(token[3]);
+			const double einf = to_d(token[3]);
 			if (einf <= 0) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -706,14 +858,14 @@ int input_data(FILE *fp)
 				const char **tk = (const char **)&token[4 + (q * nper)];
 				pole_t *pl = &mt->pole[mt->npole];
 				pl->type = ptype;
-				pl->a = atof(tk[0]);
-				pl->b = atof(tk[1]);
-				pl->c = ((nper >= 3) ? atof(tk[2]) : 0);
+				pl->a = to_d(tk[0]);
+				pl->b = to_d(tk[1]);
+				pl->c = ((nper >= 3) ? to_d(tk[2]) : 0);
 				pl->d = 1;
 				if (ptype == 5) {
 					// Cole-Davidson は α = 0 の H-N なので β を c から d に移す
 					if (cd) { pl->d = pl->c; pl->c = 0; }
-					else    { pl->d = atof(tk[3]); }
+					else    { pl->d = to_d(tk[3]); }
 					if ((pl->c < 0) || (pl->c >= 1)) {
 						printf("*** %s : alpha must be 0 <= alpha < 1\n", strkey);
 						return 1;
@@ -747,14 +899,14 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 0) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			double v[6] = {0, 0, 0, 0, 0, 0};
 			for (int d = 0; d < nval - 1; d++) {
-				v[d] = atof(token[3 + d]);
+				v[d] = to_d(token[3 + d]);
 			}
 			if (!strcmp(strkey, "anisoeps")) Material[mid].eps6_given = 1;
 			// 対角成分は正、テンソルは正定値であること
@@ -765,6 +917,15 @@ int input_data(FILE *fp)
 			double chk[6];
 			if (tensor6_inverse(v, chk)) {
 				printf("*** %s : the tensor is singular\n", strkey);
+				return 1;
+			}
+			// 主座小行列式 (Sylvester)。並びは xx yy zz xy yz zx
+			const double m2 = (v[0] * v[1]) - (v[3] * v[3]);
+			const double m3 = (v[0] * ((v[1] * v[2]) - (v[4] * v[4])))
+			                - (v[3] * ((v[3] * v[2]) - (v[4] * v[5])))
+			                + (v[5] * ((v[3] * v[4]) - (v[1] * v[5])));
+			if ((m2 <= 0) || (m3 <= 0)) {
+				printf("*** %s : the tensor of material %d is not positive definite\n", strkey, mid);
 				return 1;
 			}
 			double *dst = ((strkey[5] == 'e') ? Material[mid].eps6 : Material[mid].mu6);
@@ -778,7 +939,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 2) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -798,8 +959,8 @@ int input_data(FILE *fp)
 				mt->bhaniso = 1;
 			}
 
-			const double hh = atof(token[iv]);
-			const double bb = atof(token[iv + 1]);
+			const double hh = to_d(token[iv]);
+			const double bb = to_d(token[iv + 1]);
 			if ((hh <= 0) || (bb <= 0)) {
 				printf("*** bh : H and B must be positive (origin is implicit)\n");
 				return 1;
@@ -821,7 +982,7 @@ int input_data(FILE *fp)
 		}
 		else if (!strcmp(strkey, "direct")) {
 			// direct = 0|1  : 直接解法 (RCM + スカイライン Cholesky) を使う
-			Direct = (atoi(token[2]) != 0);
+			Direct = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "bertotti")) {
 			// bertotti = <material_id> <kh> <alpha> <ke> [<d>]
@@ -832,16 +993,16 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 0) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			material_t *mt = &Material[mid];
-			mt->be_kh    = atof(token[3]);
-			mt->be_alpha = atof(token[4]);
-			mt->be_ke    = atof(token[5]);
-			mt->be_d     = ((nval >= 5) ? atof(token[6]) : 0);
+			mt->be_kh    = to_d(token[3]);
+			mt->be_alpha = to_d(token[4]);
+			mt->be_ke    = to_d(token[5]);
+			mt->be_d     = ((nval >= 5) ? to_d(token[6]) : 0);
 			if ((mt->be_kh < 0) || (mt->be_ke < 0) || (mt->be_d < 0) || (mt->be_alpha <= 0)) {
 				printf("*** bertotti : kh, ke, d must be >= 0 and alpha > 0 (material %d)\n", mid);
 				return 1;
@@ -849,6 +1010,11 @@ int input_data(FILE *fp)
 		}
 		else if (!strcmp(strkey, "mesh")) {
 			// mesh = <file.msh>  : 非構造格子 (Gmsh ASCII 2.2) を読む
+			if (strlen(token[2]) >= sizeof(MeshFile)) {
+				printf("*** mesh : the file name is too long (more than %d characters)\n",
+					(int)sizeof(MeshFile) - 1);
+				return 1;
+			}
 			strcpy(MeshFile, token[2]);
 			MeshMode = 1;
 		}
@@ -858,8 +1024,8 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			RegionTag[NRegion] = atoi(token[2]);
-			RegionMat[NRegion] = atoi(token[3]);
+			RegionTag[NRegion] = to_i(token[2]);
+			RegionMat[NRegion] = to_i(token[3]);
 			NRegion++;
 		}
 		else if (!strcmp(strkey, "electrode")) {
@@ -868,12 +1034,12 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int cid = atoi(token[3]);
+			const int cid = to_i(token[3]);
 			if ((cid < 0) || (cid >= MAXPORT)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			ElecTag[NElectrode] = atoi(token[2]);
+			ElecTag[NElectrode] = to_i(token[2]);
 			ElecCond[NElectrode] = cid;
 			if (cid > NPort) NPort = cid;
 			NElectrode++;
@@ -884,7 +1050,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			Temperature = atof(token[2]);
+			Temperature = to_d(token[2]);
 		}
 		else if (!strcmp(strkey, "tempco")) {
 			// tempco = <material_id> <alpha> [<T0>]
@@ -894,13 +1060,13 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 0) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			Material[mid].tempco = atof(token[3]);
-			if (nval == 3) Material[mid].temp0 = atof(token[4]);
+			Material[mid].tempco = to_d(token[3]);
+			if (nval == 3) Material[mid].temp0 = to_d(token[4]);
 		}
 		else if (!strcmp(strkey, "epstempco") || !strcmp(strkey, "mutempco")
 		      || !strcmp(strkey, "bhtempco")) {
@@ -913,13 +1079,13 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 0) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const double al = atof(token[3]);
-			const double t0 = ((nval >= 3) ? atof(token[4]) : 20);
+			const double al = to_d(token[3]);
+			const double t0 = ((nval >= 3) ? to_d(token[4]) : 20);
 			if      (strkey[0] == 'e') { Material[mid].epstempco = al; Material[mid].epstemp0 = t0; }
 			else if (strkey[0] == 'm') { Material[mid].mutempco  = al; Material[mid].mutemp0  = t0; }
 			else                       { Material[mid].bhtempco  = al; Material[mid].bhtemp0  = t0; }
@@ -938,7 +1104,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 0) || (mid >= NMaterial) || (Material[mid].ntemp[kind] > 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -946,8 +1112,8 @@ int input_data(FILE *fp)
 			material_t *mt = &Material[mid];
 			const int nt = (nval - 1) / 2;
 			for (int k = 0; k < nt; k++) {
-				mt->tempT[kind][k] = atof(token[3 + (2 * k)]);
-				mt->tempF[kind][k] = atof(token[4 + (2 * k)]);
+				mt->tempT[kind][k] = to_d(token[3 + (2 * k)]);
+				mt->tempF[kind][k] = to_d(token[4 + (2 * k)]);
 				// 温度は狭義単調増加、倍率は正 (0 以下は εr / μr / B が破綻する)
 				if ((mt->tempF[kind][k] <= 0)
 				 || ((k > 0) && (mt->tempT[kind][k] <= mt->tempT[kind][k - 1]))) {
@@ -965,13 +1131,13 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int cid = atoi(token[2]);
+			const int cid = to_i(token[2]);
 			if ((cid < 0) || (cid >= MAXPORT)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			CondTempco[cid] = atof(token[3]);
-			if (nval == 3) CondTemp0[cid] = atof(token[4]);
+			CondTempco[cid] = to_d(token[3]);
+			if (nval == 3) CondTemp0[cid] = to_d(token[4]);
 		}
 		else if (!strcmp(strkey, "conductortempcotable")) {
 			// conductortempcotable = <conductor_id> <T1> <f1> <T2> <f2> ...
@@ -981,15 +1147,15 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int cid = atoi(token[2]);
+			const int cid = to_i(token[2]);
 			if ((cid < 0) || (cid >= MAXPORT) || (CondNTemp[cid] > 0)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			const int nt = (nval - 1) / 2;
 			for (int k = 0; k < nt; k++) {
-				CondTempT[cid][k] = atof(token[3 + (2 * k)]);
-				CondTempF[cid][k] = atof(token[4 + (2 * k)]);
+				CondTempT[cid][k] = to_d(token[3 + (2 * k)]);
+				CondTempF[cid][k] = to_d(token[4 + (2 * k)]);
 				if ((CondTempF[cid][k] <= 0) || ((k > 0) && (CondTempT[cid][k] <= CondTempT[cid][k - 1]))) {
 					printf(errfmt2, strkey);
 					return 1;
@@ -1004,8 +1170,8 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
-			const double k = atof(token[3]);
+			const int mid = to_i(token[2]);
+			const double k = to_d(token[3]);
 			if ((mid < 0) || (mid >= NMaterial) || (k < 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1019,8 +1185,8 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
-			const double c = atof(token[3]);
+			const int mid = to_i(token[2]);
+			const double c = to_d(token[3]);
 			if ((mid < 0) || (mid >= NMaterial) || (c < 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1037,9 +1203,9 @@ int input_data(FILE *fp)
 				return 1;
 			}
 			TransientOn = 1;
-			TransientTime = atof(token[2]);
-			TransientSteps = atoi(token[3]);
-			if (nval >= 3) TransientTheta = atof(token[4]);
+			TransientTime = to_d(token[2]);
+			TransientSteps = to_i(token[3]);
+			if (nval >= 3) TransientTheta = to_d(token[4]);
 			if ((TransientTime <= 0) || (TransientSteps < 1)
 			 || (TransientTheta < 0.5) || (TransientTheta > 1)) {
 				printf(errfmt2, strkey);
@@ -1058,8 +1224,8 @@ int input_data(FILE *fp)
 			WaveT = (double *)malloc((size_t)WaveN * sizeof(double));
 			WaveF = (double *)malloc((size_t)WaveN * sizeof(double));
 			for (int k = 0; k < WaveN; k++) {
-				WaveT[k] = atof(token[2 + (2 * k)]);
-				WaveF[k] = atof(token[3 + (2 * k)]);
+				WaveT[k] = to_d(token[2 + (2 * k)]);
+				WaveF[k] = to_d(token[3 + (2 * k)]);
 				if ((k > 0) && (WaveT[k] < WaveT[k - 1])) {
 					printf(errfmt2, strkey);
 					return 1;
@@ -1073,13 +1239,13 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int cid = atoi(token[2]);
+			const int cid = to_i(token[2]);
 			if ((cid < 0) || (cid >= MAXPORT)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			HeatSinkOn[cid] = 1;
-			HeatSinkT[cid] = atof(token[3]);
+			HeatSinkT[cid] = to_d(token[3]);
 		}
 		else if (!strcmp(strkey, "convection") || !strcmp(strkey, "radiation")) {
 			// convection = <h [W/(m^2 K)]> <T_amb [degC]> [<x1> <x2> <y1> <y2> <z1> <z2>]
@@ -1097,10 +1263,10 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			bc->c = atof(token[2]);
-			bc->t = atof(token[3]);
+			bc->c = to_d(token[2]);
+			bc->t = to_d(token[3]);
 			bc->box = (nval == 8);
-			for (int d = 0; d < 6; d++) bc->g[d] = (bc->box ? atof(token[4 + d]) : 0);
+			for (int d = 0; d < 6; d++) bc->g[d] = (bc->box ? to_d(token[4 + d]) : 0);
 			int bad = (bc->c < 0) || (rad && ((bc->c > 1) || (bc->t <= -KELVIN)));
 			for (int d = 0; bc->box && (d < 3); d++) {
 				if (bc->g[2 * d] > bc->g[(2 * d) + 1]) bad = 1;
@@ -1134,8 +1300,8 @@ int input_data(FILE *fp)
 			}
 			const int nt = nval / 2;
 			for (int k = 0; k < nt; k++) {
-				tt[k] = atof(token[2 + (2 * k)]);
-				tf[k] = atof(token[3 + (2 * k)]);
+				tt[k] = to_d(token[2 + (2 * k)]);
+				tf[k] = to_d(token[3 + (2 * k)]);
 				// 温度は狭義単調増加、倍率は 0 以上 (自然対流は T = T_a で h = 0)
 				if ((tf[k] < 0) || ((k > 0) && (tt[k] <= tt[k - 1]))) {
 					printf(errfmt2, strkey);
@@ -1158,8 +1324,8 @@ int input_data(FILE *fp)
 			}
 			const int np = (nval - 1) / 2;
 			for (int i = 0; i < np; i++) {
-				ProfX[k][i] = atof(token[3 + (2 * i)]);
-				ProfF[k][i] = atof(token[4 + (2 * i)]);
+				ProfX[k][i] = to_d(token[3 + (2 * i)]);
+				ProfF[k][i] = to_d(token[4 + (2 * i)]);
 				// 位置は狭義単調増加、倍率は 0 以上
 				if ((ProfF[k][i] < 0) || ((i > 0) && (ProfX[k][i] <= ProfX[k][i - 1]))) {
 					printf(errfmt2, strkey);
@@ -1174,11 +1340,11 @@ int input_data(FILE *fp)
 			//   分散の代わり。出力は直列とバイト一致)。WITH_MPI=OFF のビルドでは黙って直列に落ちず入力エラー
 			// mpisolve = 2 : さらに行列そのものを行ブロックで分散する (各 rank は自分の行だけを組み立てて持つ。
 			//   構造格子の C / L / R だけ。出力は同じくバイト一致)
-			if ((nval != 1) || (atoi(token[2]) < 0) || (atoi(token[2]) > 2)) {
+			if ((nval != 1) || (to_i(token[2]) < 0) || (to_i(token[2]) > 2)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			MpiSolve = atoi(token[2]);
+			MpiSolve = to_i(token[2]);
 			if (MpiSolve && !mpi_enabled()) {
 				printf("%s\n", "*** mpisolve = 1 / 2 needs a build with -DWITH_MPI=ON (this binary was built without MPI)");
 				return 1;
@@ -1215,11 +1381,11 @@ int input_data(FILE *fp)
 		else if (!strcmp(strkey, "radiationexchange")) {
 			// radiationexchange = 1 : 輻射を課した露出面どうしの相互放射 (灰色・拡散、形態係数は
 			//   閉形式、遮蔽は面の中心どうしの線分で判定)。0 なら各面は周囲 (T_r) とだけ交換する
-			if ((nval != 1) || ((atoi(token[2]) != 0) && (atoi(token[2]) != 1))) {
+			if ((nval != 1) || ((to_i(token[2]) != 0) && (to_i(token[2]) != 1))) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			RadExchange = atoi(token[2]);
+			RadExchange = to_i(token[2]);
 		}
 		else if (!strcmp(strkey, "thermal")) {
 			// thermal = <I [A]> [<maxiter> [<tol>]]  : 電気-熱連成 (定常、analysis = R)
@@ -1231,9 +1397,9 @@ int input_data(FILE *fp)
 				return 1;
 			}
 			ThermalOn = 1;
-			ThermalCurrent = atof(token[2]);
-			if (nval >= 2) ThermalMaxIter = atoi(token[3]);
-			if (nval >= 3) ThermalTol = atof(token[4]);
+			ThermalCurrent = to_d(token[2]);
+			if (nval >= 2) ThermalMaxIter = to_i(token[3]);
+			if (nval >= 3) ThermalTol = to_d(token[4]);
 			if ((ThermalCurrent <= 0) || (ThermalMaxIter < 1) || (ThermalTol <= 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1254,8 +1420,8 @@ int input_data(FILE *fp)
 					printf(errfmt2, strkey);
 					return 1;
 				}
-				const double f0 = atof(token[3]), f1 = atof(token[4]);
-				const int nf = atoi(token[5]);
+				const double f0 = to_d(token[3]), f1 = to_d(token[4]);
+				const int nf = to_i(token[5]);
 				if ((f0 <= 0) || (f1 < f0) || (nf < 1) || (nf > MAXSWEEP)) {
 					printf(errfmt2, strkey);
 					return 1;
@@ -1272,7 +1438,7 @@ int input_data(FILE *fp)
 					return 1;
 				}
 				for (int q = 0; q < nval; q++) {
-					FreqSweep[q] = atof(token[2 + q]);
+					FreqSweep[q] = to_d(token[2 + q]);
 					if (FreqSweep[q] <= 0) {
 						printf(errfmt2, strkey);
 						return 1;
@@ -1290,7 +1456,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			FieldOut = (atoi(token[2]) != 0);
+			FieldOut = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "hdf5")) {
 			// hdf5 = 0|1  : 掃引・履歴の系列を ofe_series.h5 に書く
@@ -1302,7 +1468,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			Hdf5Out = (atoi(token[2]) != 0);
+			Hdf5Out = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "awall")) {
 			// awall = <physical_tag>  : その面で A の接線成分を 0 に固定する
@@ -1312,7 +1478,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			AWallTag[NAWall] = atoi(token[2]);
+			AWallTag[NAWall] = to_i(token[2]);
 			NAWall++;
 		}
 		else if (!strcmp(strkey, "gauge")) {
@@ -1324,7 +1490,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			GaugeTree = (atoi(token[2]) != 0);
+			GaugeTree = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "ja")) {
 			// ja = <material_id> <Ms> <a> <alpha> <k> <c>
@@ -1333,17 +1499,17 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			if ((mid < 2) || (mid >= NMaterial)) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 			ja_t *ja = &Material[mid].ja;
-			ja->ms    = atof(token[3]);
-			ja->a     = atof(token[4]);
-			ja->alpha = atof(token[5]);
-			ja->k     = atof(token[6]);
-			ja->c     = atof(token[7]);
+			ja->ms    = to_d(token[3]);
+			ja->a     = to_d(token[4]);
+			ja->alpha = to_d(token[5]);
+			ja->k     = to_d(token[6]);
+			ja->c     = to_d(token[7]);
 			if ((ja->ms <= 0) || (ja->a <= 0) || (ja->k <= 0)
 			 || (ja->alpha < 0) || (ja->c < 0) || (ja->c >= 1)) {
 				printf(errfmt2, strkey);
@@ -1358,7 +1524,7 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int mid = atoi(token[2]);
+			const int mid = to_i(token[2]);
 			const char ax = (char)tolower((int)token[3][0]);
 			const int d = ((ax == 'x') ? 0 : (ax == 'y') ? 1 : (ax == 'z') ? 2 : -1);
 			if ((mid < 2) || (mid >= NMaterial) || (d < 0) || (token[3][1] != '\0')) {
@@ -1366,7 +1532,7 @@ int input_data(FILE *fp)
 				return 1;
 			}
 			ja_t *ja = &Material[mid].ja;
-			for (int q = 0; q < 5; q++) ja->axp[d][q] = atof(token[4 + q]);
+			for (int q = 0; q < 5; q++) ja->axp[d][q] = to_d(token[4 + q]);
 			const double *pa = ja->axp[d];
 			if ((pa[0] <= 0) || (pa[1] <= 0) || (pa[3] <= 0) || (pa[2] < 0) || (pa[4] < 0) || (pa[4] >= 1)) {
 				printf(errfmt2, strkey);
@@ -1386,7 +1552,7 @@ int input_data(FILE *fp)
 			}
 			NSweep = nval;
 			for (int q = 0; q < nval; q++) {
-				Sweep[q] = atof(token[2 + q]);
+				Sweep[q] = to_d(token[2 + q]);
 			}
 		}
 		else if (!strcmp(strkey, "currentsweep2")) {
@@ -1397,15 +1563,15 @@ int input_data(FILE *fp)
 				return 1;
 			}
 			NSweep2 = nval;
-			for (int q = 0; q < nval; q++) Sweep2[q] = atof(token[2 + q]);
+			for (int q = 0; q < nval; q++) Sweep2[q] = to_d(token[2 + q]);
 		}
 		else if (!strcmp(strkey, "javector")) {
 			// javector = 0 | 1 : 1 でベクトル J-A (等方性、断面 2 次元の面内 2 成分)
-			if ((nval != 1) || ((atoi(token[2]) != 0) && (atoi(token[2]) != 1))) {
+			if ((nval != 1) || ((to_i(token[2]) != 0) && (to_i(token[2]) != 1))) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			JaVector = atoi(token[2]);
+			JaVector = to_i(token[2]);
 		}
 		else if (!strcmp(strkey, "japrobe")) {
 			// japrobe = <x> <y> <z> : その点に近い Gauss 点の H, B (面内のベクトル) を掃引の各点でログに出す
@@ -1413,12 +1579,12 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			for (int q = 0; q < 3; q++) JaProbe[q] = atof(token[2 + q]);
+			for (int q = 0; q < 3; q++) JaProbe[q] = to_d(token[2 + q]);
 			JaProbeOn = 1;
 		}
 		else if (!strcmp(strkey, "jasub")) {
 			// jasub = <n>  : 1 ステップあたりの J-A 部分積分数
-			JaSub = atoi(token[2]);
+			JaSub = to_i(token[2]);
 			if (JaSub < 1) JaSub = 1;
 		}
 		else if (!strcmp(strkey, "nlsolver")) {
@@ -1427,9 +1593,9 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			NlMaxiter = atoi(token[2]);
-			NlTol     = atof(token[3]);
-			NlRelax   = atof(token[4]);
+			NlMaxiter = to_i(token[2]);
+			NlTol     = to_d(token[3]);
+			NlRelax   = to_d(token[4]);
 			if (NlMaxiter < 1) NlMaxiter = 1;
 			if (NlTol <= 0) NlTol = 1e-5;
 			if ((NlRelax <= 0) || (NlRelax > 1)) NlRelax = 1.0;
@@ -1440,8 +1606,8 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			const int cid = atoi(token[2]);
-			const double val = atof(token[3]);
+			const int cid = to_i(token[2]);
+			const double val = to_d(token[3]);
 			if ((cid < 0) || (cid >= MAXPORT) || (val <= 0)) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1450,7 +1616,7 @@ int input_data(FILE *fp)
 		}
 		else if (!strcmp(strkey, "frequency")) {
 			// frequency = <f [Hz]>  : tanδ による並列コンダクタンスの計算に使う
-			Freq = atof(token[2]);
+			Freq = to_d(token[2]);
 			if (Freq < 0) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1458,7 +1624,7 @@ int input_data(FILE *fp)
 		}
 		else if (!strcmp(strkey, "current")) {
 			// current = <I [A]>  : 静磁場解析の励振電流
-			Curr = atof(token[2]);
+			Curr = to_d(token[2]);
 			if (Curr == 0) {
 				printf(errfmt2, strkey);
 				return 1;
@@ -1502,21 +1668,21 @@ int input_data(FILE *fp)
 		}
 		else if (!strcmp(strkey, "linelength")) {
 			// 等価回路 (ofe_post) を作るときの線路長 [m]。省略時は解析領域長
-			LineLength = atof(token[2]);
+			LineLength = to_d(token[2]);
 			if (LineLength <= 0) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 		}
 		else if (!strcmp(strkey, "voltage")) {
-			Volt = atof(token[2]);
+			Volt = to_d(token[2]);
 			if (Volt == 0) {
 				printf(errfmt2, strkey);
 				return 1;
 			}
 		}
 		else if (!strcmp(strkey, "nsection")) {
-			NSection = atoi(token[2]);
+			NSection = to_i(token[2]);
 			if (NSection < 1) NSection = 1;
 		}
 		else if (!strcmp(strkey, "solver")) {
@@ -1524,17 +1690,19 @@ int input_data(FILE *fp)
 				printf(errfmt2, strkey);
 				return 1;
 			}
-			Solver.maxiter = atoi(token[2]);
-			Solver.nout    = atoi(token[3]);
-			Solver.converg = atof(token[4]);
+			Solver.maxiter = to_i(token[2]);
+			Solver.nout    = to_i(token[3]);
+			Solver.converg = to_d(token[4]);
 			if (Solver.maxiter < 1) Solver.maxiter = 1;
 			if (Solver.nout    < 1) Solver.nout = 1;
 			if (Solver.converg <= 0) Solver.converg = 1e-9;
 		}
 		else {
-			// 未知のキーは無視する (ポスト処理用キーの共存を許す)
-			;
+			// 未知のキーは無視する (.ofd やポスト処理用キーの共存を許す) が、綴り違いに気づけるよう知らせる
+			copy_utf8(strsave, strkey, 80);
+			input_warn("unknown key ignored : %s", strsave);
 		}
+		if (NumBad) return 1;		// 数値の誤り (メッセージは num_error() が出した)
 	}
 
 	// 異方性の J-A : 指定しない軸を ja の行の値で埋める (温度補正の Ms の倍率より前に)
@@ -1551,6 +1719,15 @@ int input_data(FILE *fp)
 			ja->axp[d][3] = ja->k; ja->axp[d][4] = ja->c;
 		}
 		ja->aniso = 1;
+	}
+	// anisoeps は周波数に依らないテンソルで εr を置き換えるので、分散の極が黙って消える (R では tanδ だけが
+	// 残って食い違う)。行の順はどちらが先でもよいので読み終えてから見る
+	for (int m = 0; m < NMaterial; m++) {
+		if (Material[m].eps6_given && (Material[m].npole > 0)) {
+			printf("*** material %d cannot have both anisoeps and a dispersion model "
+				"(debye / lorentz / drude / colecole / havriliak / coledavidson)\n", m);
+			return 1;
+		}
 	}
 	// 分散材料の展開と異方性の埋め (周波数掃引では material_freq を呼び直す)
 	// 導電率の温度補正 σ(T) = σ0/(1 + α(T-T0))。
@@ -1660,8 +1837,9 @@ int input_data(FILE *fp)
 		for (int p = 0; p < MAXPORT; p++) {
 			if (CondSigma[p] > 0) have_condsig = 1;
 		}
-		// Rs は conductorsigma があれば計算されるので、F でなくても読まれる
-		const int use_condsig = ((Analysis & ANALYSIS_F) != 0) || have_condsig;
+		// Rs は導体の断面積があるときだけ計算される : 構造格子で tline あり、または断面 2 次元の格子 (M / F だけ)
+		const int use_condsig = ((Analysis & ANALYSIS_F) != 0)
+			|| (have_condsig && (MeshMode ? ((Analysis & ANALYSIS_M) != 0) : (Tline != 0)));
 
 		for (int m = 0; m < NMaterial; m++) {
 			const material_t *mt = &Material[m];
@@ -1679,7 +1857,7 @@ int input_data(FILE *fp)
 				input_warn("the dispersion of material %d is not read by the selected "
 					"analysis (only C and R use epsr)", m);
 			}
-			if ((mt->tand > 0) && !use_eps) {
+			if ((mt->tand > 0) && !(Analysis & ANALYSIS_R)) {
 				input_warn("tand (material %d) is not read by the selected analysis "
 					"(only R uses it, and only when frequency > 0)", m);
 			}
@@ -1708,13 +1886,18 @@ int input_data(FILE *fp)
 				input_warn("bhtempco / bhtemptable (material %d) has no effect because the "
 					"material has no bh curve and no ja model", m);
 			}
-			if (bht && !(Analysis & ANALYSIS_M)) {
+			if (bht && !(Analysis & (ANALYSIS_M | ANALYSIS_F | ANALYSIS_A))) {
 				input_warn("bhtempco / bhtemptable (material %d) scales the B-H curve, which "
-					"only analysis M reads", m);
+					"only analysis M / F / A read", m);
 			}
 		}
 		for (int p = 0; p < MAXPORT; p++) {
 			const int ctt = ((CondTempco[p] != 0) || (CondNTemp[p] > 0));
+			if ((CondSigma[p] > 0) && !use_condsig) {
+				input_warn("conductorsigma (conductor %d) is not read by the selected analysis "
+					"(only analysis F and Rs use it; Rs needs tline and the cross-section of the "
+					"conductors); for R / A / E give sigma in material instead", p);
+			}
 			if (ctt && !use_condsig) {
 				input_warn("conductortempco / conductortempcotable (conductor %d) scales "
 					"CondSigma, which only Rs and analysis F read; for R / A / E use "
@@ -1742,11 +1925,25 @@ int input_data(FILE *fp)
 			for (int m = 0; m < NMaterial; m++) {
 				if ((Material[m].npole > 0) || (Material[m].tand > 0)) freqdep = 1;
 			}
+			if ((Analysis & ANALYSIS_M) && have_bertotti()) freqdep = 1;		// 鉄損
 			if (!freqdep) {
 				input_warn("frequencysweep has no effect : the selected analysis and "
-					"materials do not depend on frequency (F / A, tand or a "
-					"dispersive material are needed)");
+					"materials do not depend on frequency (F / A, tand, a "
+					"dispersive material or bertotti are needed)");
 			}
+		}
+		// 格子の種類が違うと読まれないキー
+		if (MeshMode) {
+			if ((NGeometry > 0) || (NConductor > 0) || (nxr > 0) || (nyr > 0) || (nzr > 0)) {
+				input_warn("xmesh / ymesh / zmesh / geometry / conductor are not read with the mesh key "
+					"(use region / electrode)");
+			}
+		}
+		else if ((NRegion > 0) || (NElectrode > 0)) {
+			input_warn("region / electrode have no effect without the mesh key (use geometry / conductor)");
+		}
+		if (((NAWall > 0) || GaugeTree) && !(Analysis & (ANALYSIS_A | ANALYSIS_E))) {
+			input_warn("awall / gauge are only read by analysis A (3-D eddy current)");
 		}
 	}
 
@@ -1924,6 +2121,10 @@ int input_data(FILE *fp)
 			printf("%s\n", "*** transient with analysis M needs exactly one port");
 			return 1;
 		}
+		if (NFreqSweep > 0) {
+			printf("%s\n", "*** transient with analysis M cannot be combined with frequencysweep");
+			return 1;
+		}
 		if (NSweep > 0) {
 			printf("%s\n", "*** transient with analysis M cannot be combined with currentsweep "
 				"(use waveform for the current history)");
@@ -2031,7 +2232,14 @@ int input_data(FILE *fp)
 				printf("*** invalid region material id (tag %d)\n", RegionTag[q]);
 				return 1;
 			}
+			if (RegionMat[q] == 1) {
+				printf("*** region (tag %d) : material 1 (PEC) is reserved and not implemented; "
+					"give the surface of the conductor as an electrode\n", RegionTag[q]);
+				return 1;
+			}
 		}
+		// 以下は構造格子の側にもある検査 (この分岐は途中で return するので、ここにも要る)
+		if (tline_check()) return 1;
 		// M / F は断面 2 次元の定式化なので、非構造格子では三角形で切った
 		// 断面の格子 (四面体を含まない .msh) でしか解けない。格子の次元は
 		// 読み込むまで分からないので、ここでは弾かず setup() で判定する
@@ -2090,6 +2298,7 @@ int input_data(FILE *fp)
 				return 1;
 			}
 		}
+		if (mesh_nl_checks() || bertotti_check()) return 1;
 		// 断面 2 次元 (M / F) の非線形・ヒステリシスの検査は構造格子と共通
 		if ((Analysis & (ANALYSIS_M | ANALYSIS_F)) && mag_nl_checks()) return 1;
 		return 0;
@@ -2116,6 +2325,11 @@ int input_data(FILE *fp)
 	for (int n = 0; n < NGeometry; n++) {
 		if ((Geometry[n].m < 0) || (Geometry[n].m >= NMaterial)) {
 			printf("*** invalid geometry material id #%d\n", n + 1);
+			return 1;
+		}
+		if (Geometry[n].m == 1) {
+			printf("*** geometry #%d : material 1 (PEC) is reserved and not implemented; "
+				"use the conductor key for a conductor\n", n + 1);
 			return 1;
 		}
 	}
@@ -2150,11 +2364,7 @@ int input_data(FILE *fp)
 		}
 	}
 
-	// L 解析は TEM 仮定 (単位長あたり) でのみ意味を持つ
-	if ((Analysis & ANALYSIS_L) && !Tline) {
-		printf("%s\n", "*** analysis L requires the tline key (TEM per-unit-length)");
-		return 1;
-	}
+	if (tline_check()) return 1;
 	// E / A 解析 (辺要素) は非構造格子専用
 	if ((Analysis & ANALYSIS_E) && !MeshMode) {
 		printf("%s\n", "*** analysis E (edge elements) requires an unstructured mesh");
@@ -2170,24 +2380,7 @@ int input_data(FILE *fp)
 		return 1;
 	}
 
-	// 鉄損 (bertotti) は静磁場の B と周波数が要る
-	{
-		int havebe = 0;
-		for (int m = 0; m < NMaterial; m++) {
-			if ((Material[m].be_kh > 0) || (Material[m].be_ke > 0) || (Material[m].be_d > 0)) havebe = 1;
-		}
-		if (havebe) {
-			if (!(Analysis & ANALYSIS_M)) {
-				printf("%s\n", "*** bertotti (iron loss) requires analysis M "
-					"(the peak flux density comes from the magnetostatic solution)");
-				return 1;
-			}
-			if (Freq <= 0) {
-				printf("%s\n", "*** bertotti (iron loss) requires the frequency key");
-				return 1;
-			}
-		}
-	}
+	if (bertotti_check()) return 1;
 
 	// M 解析 (静磁場) は断面 2 次元の定式化なので伝送線路軸が要る
 	if ((Analysis & ANALYSIS_M) && !Tline) {

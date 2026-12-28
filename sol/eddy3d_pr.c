@@ -134,6 +134,8 @@ static struct {
 	unsigned char *fix, *cond, *used;
 	double *xdr, *xdi, *br, *bi, *ur, *ui, *w1, *w2;
 	double omega;
+	int warm;			// 1 : ur / ui は前の反復の解 (端子電流に合わせて wsr + j wsi 倍) で、次の解の初期値に使える
+	double wsr, wsi;
 	double *nuq;		// 非線形 (B-H) の積分点ごとの ν [nt * nq] (NULL なら材料の ν)
 	int nax;			// 1 点あたりの ν の数 (1 = 等方性、3 = 軸ごと)
 	int nq;
@@ -2472,8 +2474,11 @@ static int pr_solve_port(FILE *fp_log, int jc, FILE *fp_iter, const char *label,
 		PR.br[i] = (PR.fix[i] ? 0 : -PR.w1[i]);
 		PR.bi[i] = (PR.fix[i] ? 0 : -PR.w2[i]);
 	}
-	const int iter = solver_cocg(&PR.Kr, &PR.Ki, 1.0, PR.br, PR.bi, PR.ur, PR.ui, PR.fix,
-		Solver.maxiter, Solver.nout, Solver.converg, fp_iter, label);
+	const int iter = PR.warm
+		? solver_cocg_warm(&PR.Kr, &PR.Ki, PR.br, PR.bi, PR.ur, PR.ui, PR.wsr, PR.wsi, PR.fix, fp_iter, label)
+		: solver_cocg(&PR.Kr, &PR.Ki, 1.0, PR.br, PR.bi, PR.ur, PR.ui, PR.fix,
+			Solver.maxiter, Solver.nout, Solver.converg, fp_iter, label);
+	PR.warm = 0;
 	if (iter < 0) {
 		fprintf(fp_log, "*** the high-order A-phi solve did not converge (%s)\n", label);
 		return 1;
@@ -2835,6 +2840,9 @@ int eddy3d_pr_heat_solve(FILE *fp_log, const double *sigelem, double cur, double
 			break;
 		}
 		const double sr = cur * ir / den, si = -cur * ii / den;
+		PR.warm = (HNuq == NULL);		// B-H の反復では使わない (cocg の注釈)
+		PR.wsr = sr;
+		PR.wsi = si;
 		for (int i = 0; i < n; i++) {
 			const double xr = PR.ur[i], xi = PR.ui[i];
 			PR.ur[i] = (sr * xr) - (si * xi);
@@ -3118,10 +3126,14 @@ static int prnl_open(prnl_t *J, FILE *fp_log)
 
 
 // x の A から各積分点の B を作り、確定済みの状態から H と行列の傾きを求める (2 次の p2nl_eval と同じ式)
+// JaReuse = 1 なら同じ x で評価済み (assemble_ja と同じ扱い)
 static void prnl_eval(prnl_t *J, const double *x)
 {
-	JaCoarse = 0;
-	JaHfail = 0;
+	if (JaReuse && !JaHstep) return;
+	if (!JaReuse) {
+		JaCoarse = 0;
+		JaHfail = 0;
+	}
 	const int nj = J->nj, nq = J->nq, nA = J->nA;
 	int j;
 #ifdef _OPENMP
@@ -3297,12 +3309,14 @@ typedef struct {
 	const double *rhs;
 	const unsigned char *fix;
 	double bref;
+	const double *xe;		// 最後に評価した点 (line_search の作業配列、NULL は無し)
 } prnl_ctx_t;
 
 static double prnl_ls_resid(void *ctx, const double *x, double *r)
 {
 	prnl_ctx_t *c = (prnl_ctx_t *)ctx;
 	prnl_eval(c->J, x);
+	c->xe = x;
 	return prnl_resid(c->J, c->Kl, c->rhs, c->fix, x, r, c->bref);
 }
 
@@ -3319,10 +3333,13 @@ static int prnl_step(prnl_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs, c
 	long ncoarse = 0;
 	double rh[2] = {0, 0};
 	double *lsw = NULL;		// 直線探索の作業配列 (JaHstep か 2 周期の往復のときだけ確保する)
-	prnl_ctx_t ctx = {J, Kl, rhs, fix, bref};
+	prnl_ctx_t ctx = {J, Kl, rhs, fix, bref, NULL};
 	double rnorm = 0, rbest = 0, lrel = NlRelax;
 	for (it = 1; it <= NlMaxiter; it++) {
+		// 直線探索の最後の試行がそのまま次の x なら、積分し直さない
+		JaReuse = ja_same_state(x, &ctx.xe, n);
 		prnl_eval(J, x);
+		JaReuse = 0;
 		rnorm = prnl_resid(J, Kl, rhs, fix, x, r, bref);
 		// 1 刻みの ΔB が大きくて J-A の B の等分割が粗すぎた (収束しても H が違う / 往復・停滞して収束しない) なら、
 		// 同じ刻みを H の刻みの積分 (JaHstep) で初めから解き直す
@@ -3602,6 +3619,7 @@ int solve_eddy3d_pr_transient(FILE *fp_log)
 			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
 				"jasub = %d)\n", JaHcount, JaSub);
 		}
+		ja_reuse_log(fp_log);
 	}
 	if (hyst) {
 		prnl_close(&J);

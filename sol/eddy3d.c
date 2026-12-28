@@ -997,6 +997,8 @@ static struct {
 	unsigned char *fix, *cond;
 	double *xdr, *br, *bi, *ur, *ui, *w1, *w2;
 	double omega;
+	int warm;			// 1 : ur / ui は前の熱の反復の解 (wsr + j wsi 倍) で、次の解の初期値に使える
+	double wsr, wsi;
 	// 非線形 (B-H) の磁性体があるときの要素の ν と Anderson の作業域 (無ければ NULL)。ν は熱連成の
 	// 反復をまたいで持ち越す (前の回の ν から始めるので、σ(T) の変化が小さくなると内側の反復は数回で済む)
 	double *nuelem, *aay, *aaf, *aayp, *aafp, *aady, *aadf;
@@ -1217,10 +1219,14 @@ static void ed_ja_close(ed_ja_t *J)
 
 
 // x の A から各要素の B を作り、確定済みの状態から H (反復中の状態) と行列の傾きを求める
+// JaReuse = 1 なら同じ x で評価済み (assemble_ja と同じ扱い)
 static void ed_ja_eval(ed_ja_t *J, const double *x)
 {
-	JaCoarse = 0;
-	JaHfail = 0;
+	if (JaReuse && !JaHstep) return;
+	if (!JaReuse) {
+		JaCoarse = 0;
+		JaHfail = 0;
+	}
 	const int nj = J->nj;
 	int j;
 #ifdef _OPENMP
@@ -1322,12 +1328,14 @@ typedef struct {
 	const double *rhs;
 	const unsigned char *fix;
 	double bref;
+	const double *xe;		// 最後に評価した点 (line_search の作業配列、NULL は無し)
 } ed_ja_ctx_t;
 
 static double ed_ja_ls_resid(void *ctx, const double *x, double *r)
 {
 	ed_ja_ctx_t *c = (ed_ja_ctx_t *)ctx;
 	ed_ja_eval(c->J, x);
+	c->xe = x;
 	return ed_ja_resid(c->J, c->Kl, c->rhs, c->fix, x, r, c->bref);
 }
 
@@ -1345,10 +1353,13 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 	long ncoarse = 0;
 	double rh[2] = {0, 0};
 	double *lsw = NULL;		// 直線探索の作業配列 (JaHstep か 2 周期の往復のときだけ確保する)
-	ed_ja_ctx_t ctx = {J, Kl, rhs, fix, bref};
+	ed_ja_ctx_t ctx = {J, Kl, rhs, fix, bref, NULL};
 	double rnorm = 0, rbest = 0, lrel = NlRelax;
 	for (it = 1; it <= NlMaxiter; it++) {
+		// 直線探索の最後の試行がそのまま次の x なら、積分し直さない
+		JaReuse = ja_same_state(x, &ctx.xe, n);
 		ed_ja_eval(J, x);
+		JaReuse = 0;
 		rnorm = ed_ja_resid(J, Kl, rhs, fix, x, r, bref);
 		// 1 刻みの ΔB が大きくて J-A の B の等分割が粗すぎた (収束しても H が違う / 往復・停滞して収束しない) なら、
 		// 同じ刻みを H の刻みの積分 (JaHstep) で初めから解き直す
@@ -1673,6 +1684,7 @@ int solve_eddy3d_transient(FILE *fp_log)
 			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
 				"jasub = %d)\n", JaHcount, JaSub);
 		}
+		ja_reuse_log(fp_log);
 	}
 	if (NPort == 1) fprintf(fp_log, "  energy : terminals = %.12e, magnetic work = %.12e, joule = %.12e [J] "
 		"(terminals - magnetic - joule = %.3e)\n", win, wmag, wjou, win - wmag - wjou);
@@ -1698,6 +1710,7 @@ int eddy3d_heat_open(FILE *fp_log)
 	const int n = ne + nn;
 	const int nelem = edge_elem_count();
 	EH.omega = 2 * PI * Freq;
+	EH.warm = 0;
 	fprintf(fp_log, "  AC heating (analysis = A) : frequency = %.6e [Hz], %d edges, "
 		"%d unknowns\n", Freq, ne, n);
 
@@ -1798,8 +1811,10 @@ int eddy3d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 	}
 	char label[64];
 	sprintf(label, "A%d", it);
-	if (solver_cocg(&EH.Kr, &EH.Ki, 1.0, EH.br, EH.bi, EH.ur, EH.ui, EH.fix,
-			Solver.maxiter, Solver.nout, Solver.converg, NULL, label) < 0) {
+	if ((EH.warm
+			? solver_cocg_warm(&EH.Kr, &EH.Ki, EH.br, EH.bi, EH.ur, EH.ui, EH.wsr, EH.wsi, EH.fix, NULL, label)
+			: solver_cocg(&EH.Kr, &EH.Ki, 1.0, EH.br, EH.bi, EH.ur, EH.ui, EH.fix,
+				Solver.maxiter, Solver.nout, Solver.converg, NULL, label)) < 0) {
 		fprintf(fp_log, "*** thermal : the A-phi solve did not converge (iteration %d)\n", it);
 		return 1;
 	}
@@ -1822,6 +1837,9 @@ int eddy3d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 
 	// 端子電流が cur (実数) になるよう s = cur / I_V 倍する
 	const double sr = cur * ir / den, si = -cur * ii / den;
+	EH.warm = (EH.nuelem == NULL);		// B-H の反復では使わない (cocg の注釈)
+	EH.wsr = sr;
+	EH.wsi = si;
 	for (int i = 0; i < n; i++) {
 		const double xr = EH.ur[i], xi = EH.ui[i];
 		EH.ur[i] = (sr * xr) - (si * xi);

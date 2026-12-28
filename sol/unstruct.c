@@ -27,50 +27,116 @@ unstruct.c
 
 // ---- Gmsh ASCII 2.2 の読み込み ----
 
-static int read_nodes(FILE *fp, int32_t **idmap, int32_t *maxid)
-{
-	char line[MESH_LINE];
+// 読み手の戻り値 : 0 = 正常、1 = 理由を表示済み、MESH_TRUNC = 途中で切れた・数が読めない (理由は mesh_read が表示する)
+#define MESH_TRUNC (2)
 
-	if (fgets(line, sizeof(line), fp) == NULL) return 1;
-	const int nn = atoi(line);
-	if (nn < 4) {
-		printf("*** mesh : too few nodes (%d)\n", nn);
+// 節の直後が終わりの行 ($EndNodes など) であること (全形式で共通)。個数が実際より小さいファイルは残りの要素が黙って
+// 落ち、最後の行の節点番号の途中で切れたファイルは別の節点を指したまま解けてしまうので、並びの読み違いとともにここで弾く
+static int section_end(FILE *fp, const char *tag)
+{
+	int c;
+	while (((c = fgetc(fp)) == '\n') || (c == '\r') || (c == ' ') || (c == '\t')) ;
+	if (c == EOF) return MESH_TRUNC;
+	ungetc(c, fp);
+	char line[MESH_LINE];
+	if ((fgets(line, sizeof(line), fp) == NULL) || strncmp(line, tag, strlen(tag))) {
+		printf("*** mesh : %s does not follow the last item of its section (the count in the header does not match, "
+			"or the layout is not supported)\n", tag);
 		return 1;
 	}
 
-	NNode = nn;
+	return 0;
+}
+
+
+// 節点数の検査と座標の配列の確保 (全形式で共通)。戻り値 0 = 正常
+static int node_alloc(long long nn)
+{
+	if (NNode > 0) {
+		printf("%s\n", "*** mesh : the file has more than one node section");
+		return 1;
+	}
+	if (nn < 4) {
+		printf("*** mesh : too few nodes (%lld)\n", nn);
+		return 1;
+	}
+	if (nn >= INT32_MAX) {
+		printf("*** mesh : too many nodes (%lld)\n", nn);
+		return 1;
+	}
+	NNode = (int)nn;
 	Xp = (double *)malloc((size_t)nn * sizeof(double));
 	Yp = (double *)malloc((size_t)nn * sizeof(double));
 	Zp = (double *)malloc((size_t)nn * sizeof(double));
-
-	// Gmsh の節点番号は 1 始まりだが連続とは限らないので対応表を作る
-	int32_t *id = (int32_t *)malloc((size_t)nn * sizeof(int32_t));
-	int32_t mx = 0;
-	for (int i = 0; i < nn; i++) {
-		if (fgets(line, sizeof(line), fp) == NULL) return 1;
-		long gid = 0;
-		double x = 0, y = 0, z = 0;
-		if (sscanf(line, "%ld %lf %lf %lf", &gid, &x, &y, &z) != 4) {
-			printf("*** mesh : invalid node line %d\n", i + 1);
-			free(id);
-			return 1;
-		}
-		id[i] = (int32_t)gid;
-		if (id[i] > mx) mx = id[i];
-		Xp[i] = x;
-		Yp[i] = y;
-		Zp[i] = z;
+	if ((Xp == NULL) || (Yp == NULL) || (Zp == NULL)) {
+		printf("*** mesh : not enough memory for %lld nodes\n", nn);
+		return 1;
 	}
 
+	return 0;
+}
+
+
+// 節点の番号表を作る (全形式で共通)。Gmsh の節点番号は 1 始まりだが連続とは限らない。
+// 番号は配列の添字になるので、1 未満はここで必ず弾く
+static int nodes_idmap(const int32_t *id, int nn, int32_t **idmap, int32_t *maxid)
+{
+	int32_t mx = 0;
+	for (int i = 0; i < nn; i++) {
+		if ((id[i] < 1) || (id[i] == INT32_MAX)) {
+			printf("*** mesh : invalid node number %d (node %d of the file; it must be 1 or larger)\n",
+				(int)id[i], i + 1);
+			return 1;
+		}
+		if (id[i] > mx) mx = id[i];
+	}
 	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
+	if (map == NULL) {
+		printf("*** mesh : not enough memory for the node numbers (up to %d)\n", (int)mx);
+		return 1;
+	}
 	for (int32_t i = 0; i <= mx; i++) map[i] = -1;
 	for (int i = 0; i < nn; i++) map[id[i]] = i;
-	free(id);
-
 	*idmap = map;
 	*maxid = mx;
 
 	return 0;
+}
+
+
+static int read_nodes(FILE *fp, int32_t **idmap, int32_t *maxid)
+{
+	char line[MESH_LINE];
+
+	if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
+	if (node_alloc(strtoll(line, NULL, 10))) return 1;
+
+	int32_t *id = (int32_t *)malloc((size_t)NNode * sizeof(int32_t));
+	int ierr = ((id == NULL) ? MESH_TRUNC : 0);
+	for (int i = 0; (i < NNode) && !ierr; i++) {
+		if (fgets(line, sizeof(line), fp) == NULL) {
+			ierr = MESH_TRUNC;
+			break;
+		}
+		long long gid = 0;
+		double x = 0, y = 0, z = 0;
+		if (sscanf(line, "%lld %lf %lf %lf", &gid, &x, &y, &z) != 4) {
+			printf("*** mesh : invalid node line %d\n", i + 1);
+			ierr = 1;
+		}
+		else if ((gid < 1) || (gid >= INT32_MAX)) {
+			printf("*** mesh : invalid node number %lld (node %d of the file)\n", gid, i + 1);
+			ierr = 1;
+		}
+		id[i] = (int32_t)gid;
+		Xp[i] = x;
+		Yp[i] = y;
+		Zp[i] = z;
+	}
+	if (!ierr) ierr = nodes_idmap(id, NNode, idmap, maxid);
+	free(id);
+
+	return ierr;
 }
 
 
@@ -576,6 +642,7 @@ static int hexp_order(int nen);
 static int prismp_order(int nen);
 
 static int hp_tables_init(void);
+static int elem_sign_check(void);
 static int elem_finish_kinds(void)
 {
 	if (hp_tables_init()) return 1;
@@ -817,6 +884,12 @@ static int elem_finish_kinds(void)
 			printf("%s\n", "*** mesh : no tetrahedron and no triangle found");
 			return 1;
 		}
+		// 四角形は組み立てない。黙って飛ばすと領域に穴があく (gmsh の Recombine が一部だけ掛かった格子で L が 12 倍、実測)
+		if (NQuad > 0) {
+			printf("*** mesh : a 2-D (cross-section) mesh must consist of triangles only "
+				"(%d quadrilaterals found; do not recombine)\n", NQuad);
+			return 1;
+		}
 		// 三角形の次数は「中間節点が頂点と違うか」で決まる (1 次では頂点で埋めてある)。
 		// 3 次 (10 節点) は Tri3 に辺の 6 節点と面心が入る (3 次でなければ -1)
 		TetOrder = ((tri3_order(Tri3) >= 3) ? tri3_order(Tri3) : (Tri2[0] != Tri[0]) ? 2 : 1);
@@ -846,13 +919,170 @@ static int elem_finish_kinds(void)
 }
 
 
+// elem_dup_check() の 1 要素分 : 昇順の頂点 (足りない分は -1) と要素番号
+typedef struct {
+	int32_t v[8];
+	int32_t e;
+} elemkey_t;
+
+static int cmp_elemkey(const void *va, const void *vb)
+{
+	const elemkey_t *a = (const elemkey_t *)va;
+	const elemkey_t *b = (const elemkey_t *)vb;
+
+	for (int i = 0; i < 8; i++) {
+		if (a->v[i] != b->v[i]) return ((a->v[i] < b->v[i]) ? -1 : 1);
+	}
+
+	return 0;
+}
+
+
+/*
+**領域の要素が 2 回入っている格子を弾く。** 領域を 2 つの物理グループに入れると 2.2 は要素をグループごとに書くので、
+そのまま組み立てると剛性が 2 重になる (C がちょうど 2 倍、L が -43%、実測)。どちらの材料にするかも決まらないので
+入力エラーにする。3 次元の格子の面 (電極・awall) は 2 回入っていてよいので見ない
+*/
+static int elem_dup_check(void)
+{
+	const int nv[4] = {4, 8, 6, 5};
+	const int ne[4] = {NTet, NHex, NPrism, NPyr};
+	const int32_t *el[4] = {Tet, Hex, Prism, Pyr};
+	const int *tg[4] = {TetTag, HexTag, PrismTag, PyrTag};
+
+	for (int k = 0; k < 4; k++) {
+		const int tri = ((MeshDim == 2) && (k == 0));
+		const int n = (tri ? NTri : ne[k]);
+		const int m = (tri ? 3 : nv[k]);
+		const int32_t *nd = (tri ? Tri : el[k]);
+		const int *tag = (tri ? TriTag : tg[k]);
+		if (n < 2) continue;
+
+		elemkey_t *key = (elemkey_t *)malloc((size_t)n * sizeof(elemkey_t));
+		if (key == NULL) {
+			printf("%s\n", "*** mesh : not enough memory for the elements");
+			return 1;
+		}
+		for (int e = 0; e < n; e++) {
+			for (int i = 0; i < 8; i++) key[e].v[i] = -1;
+			for (int i = 0; i < m; i++) {
+				const int32_t p = nd[((size_t)e * m) + i];
+				int j = i;
+				for (; (j > 0) && (key[e].v[j - 1] > p); j--) key[e].v[j] = key[e].v[j - 1];
+				key[e].v[j] = p;
+			}
+			key[e].e = e;
+		}
+		qsort(key, (size_t)n, sizeof(elemkey_t), cmp_elemkey);
+
+		int ndup = 0, a = 0, b = 0;
+		for (int i = 1; i < n; i++) {
+			if (cmp_elemkey(&key[i - 1], &key[i]) == 0) {
+				if (!ndup) { a = tag[key[i - 1].e]; b = tag[key[i].e]; }
+				ndup++;
+			}
+		}
+		free(key);
+		if (ndup > 0) {
+			printf("*** mesh : %d elements are listed twice (physical tags %d and %d); "
+				"put each part of the domain in one physical group only\n",
+				ndup, ((a < b) ? a : b), ((a < b) ? b : a));
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+
 // 格子の次数・種別の検査と、6 次以上の節点の表の用意。**表は種別によらず最後に必ず作ること** :
 // elem_finish_kinds は六面体・角柱のある格子では途中で return するので、その中に置くと四面体を含む混在格子の
 // 6 次以上で表が 0 のままになり、正しい四面体を「裏返り」として弾いた (実測)
 static int elem_finish(void)
 {
 	if (elem_finish_kinds()) return 1;
-	return ho_tables_init(TetOrder);
+	if (elem_dup_check()) return 1;
+	if (ho_tables_init(TetOrder)) return 1;
+	return elem_sign_check();
+}
+
+
+// Gmsh の要素型 -> 節点数 (1..31)。0 は「未知」
+static const int GMSH_NNODE[32] = {
+	0,  2,  3,  4,  4,  8,  6,  5,  3,  6,  9,		//  0..10
+	10, 27, 18, 14,  1,  8, 20, 15, 13,  9,			// 11..20
+	10, 12, 15, 15, 21,  4,  5,  6, 20, 35,			// 21..30
+	56												// 31
+};
+
+static int gmsh_nnode(long type)
+{
+	// 3 次の六面体・角柱・四角形 (表の外の番号)
+	if (type == 92) return 64;
+	if (type == 90) return 40;
+	if (type == 36) return 16;
+	if (type == 93) return 125;
+	if (type == 91) return 75;
+	if (type == 37) return 25;
+	// 5 次の六面体・角柱・四角形
+	if (type == 94) return 216;
+	if (type == 106) return 126;
+	if (type == 38) return 36;
+	if (type == 95) return 343;
+	if (type == 96) return 512;
+	if (type == 107) return 196;
+	if (type == 108) return 288;
+	if (type == 47) return 49;
+	if (type == 48) return 64;
+	// 6 次 / 7 次の四面体・三角形
+	if (type == 71) return 84;
+	if (type == 72) return 120;
+	if (type == 42) return 28;
+	if (type == 43) return 36;
+	// 6 次以上の線分 (境界の曲線。読み飛ばすだけ) と 1 節点の線分
+	if ((type >= 62) && (type <= 66)) return (int)type - 55;
+	if (type == 84) return 1;
+	if ((type < 1) || (type > 31)) return 0;
+
+	return GMSH_NNODE[type];
+}
+
+
+// 使う要素型 (3 次元要素と境界面)。全部の読み手で共通
+static int gmsh_type_used(long type)
+{
+	return ((type == 4) || (type == 11) || (type == 2) || (type == 9)
+	     || (type == 29) || (type == 21) || (type == 30) || (type == 23) || (type == 31) || (type == 25)
+	     || (type == 71) || (type == 42) || (type == 72) || (type == 43)
+	     || (type == 5) || (type == 3) || (type == 6) || (type == 7)
+	     || (type == 12) || (type == 17) || (type == 13) || (type == 18)
+	     || (type == 10) || (type == 16) || (type == 92) || (type == 90) || (type == 36)
+	     || (type == 93) || (type == 91) || (type == 37) || (type == 94) || (type == 106) || (type == 38)
+	     || (type == 95) || (type == 96) || (type == 107) || (type == 108) || (type == 47) || (type == 48));
+}
+
+// 点・線分 (0 / 1 次元の要素型)。gmsh は形状の点・曲線もそのまま書き出すので、これだけは黙って読み飛ばす
+static int gmsh_type_low(long type)
+{
+	return ((type == 15) || (type == 133)
+	     || (type == 1) || (type == 8) || ((type >= 26) && (type <= 28)) || ((type >= 62) && (type <= 67))
+	     || (type == 70) || (type == 84) || (type == 134));
+}
+
+
+/*
+要素型の振り分け : 節点数 (使う型)、0 (読み飛ばす点・線分)、-1 (対応しない型。理由を表示済み)。
+**対応しない面・体積の要素を黙って飛ばすと領域や電極に穴があいたまま解けてしまう** (2 次の 14 節点ピラミッドの格子で
+C が -52%、実測) ので、点・線分以外は必ず弾く
+*/
+static int gmsh_type_nn(long type)
+{
+	if (gmsh_type_used(type)) return gmsh_nnode(type);
+	if (gmsh_type_low(type)) return 0;
+	printf("*** mesh : element type %ld is not supported%s\n", type,
+		(((type == 14) || (type == 19)) ? " (pyramids are first order only)" : ""));
+
+	return -1;
 }
 
 
@@ -862,13 +1092,14 @@ static int read_elements(FILE *fp, const int32_t *idmap, int32_t maxid, int v1)
 {
 	char line[MESH_LINE];
 
-	if (fgets(line, sizeof(line), fp) == NULL) return 1;
-	const int ne = atoi(line);
+	if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
+	const long long ne = strtoll(line, NULL, 10);
+	if ((ne < 0) || (ne >= INT32_MAX)) return MESH_TRUNC;
 
 	elem_reset();
 
 	for (int e = 0; e < ne; e++) {
-		if (fgets(line, sizeof(line), fp) == NULL) return 1;
+		if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
 
 		// id type ntags tag1 ... tagn node1 ...
 		int nv = 0;
@@ -877,34 +1108,32 @@ static int read_elements(FILE *fp, const int32_t *idmap, int32_t maxid, int v1)
 		while ((nv < (ELEM_NMAX + 16)) && (*p != '\0')) {
 			while ((*p == ' ') || (*p == '\t')) p++;
 			if ((*p == '\0') || (*p == '\n') || (*p == '\r')) break;
-			v[nv++] = strtol(p, &p, 10);
+			char *q = p;
+			v[nv] = strtol(p, &q, 10);
+			if (q == p) break;			// 数でない (節の終わりの行など)
+			nv++;
+			p = q;
 		}
-		if (nv < 4) continue;
+		// 欄の足りない行は飛ばさずに弾く (飛ばすと領域に穴があいたまま解ける)
+		if ((nv < 4) || (!v1 && ((v[2] < 0) || (v[2] > (nv - 3)))) || (v1 && (nv < 5))) {
+			printf("*** mesh : the line of element %d is too short or malformed\n", e + 1);
+			return 1;
+		}
 
-		const int type = (int)v[1];
 		const int ntag = (v1 ? 2 : (int)v[2]);
-		if (nv < 3 + ntag) continue;
 		const int tag = (v1 ? (int)v[2] : (ntag > 0) ? (int)v[3] : 0);
 		const int off = 3 + ntag;
 
-		// 節点数 : 四面体 (型 4 / 11) と三角形 (型 2 / 9)
-		const int nn = ((type == 4) ? 4 : (type == 11) ? 10 : (type == 29) ? 20 : (type == 30) ? 35 : (type == 31) ? 56 : (type == 71) ? 84 : (type == 72) ? 120
-		              : (type == 2) ? 3 : (type == 9) ? 6 : (type == 21) ? 10 : (type == 23) ? 15 : (type == 25) ? 21
-		              : (type == 42) ? 28 : (type == 43) ? 36
-		              : (type == 5) ? 8 : (type == 3) ? 4 : (type == 6) ? 6
-		              : (type == 7) ? 5
-		              : (type == 12) ? 27 : (type == 17) ? 20
-		              : (type == 13) ? 18 : (type == 18) ? 15
-		              : (type == 10) ? 9 : (type == 16) ? 8
-		              : (type == 92) ? 64 : (type == 90) ? 40 : (type == 36) ? 16
-		              : (type == 93) ? 125 : (type == 91) ? 75 : (type == 37) ? 25
-		              : (type == 94) ? 216 : (type == 106) ? 126 : (type == 38) ? 36
-		              : (type == 95) ? 343 : (type == 107) ? 196 : (type == 47) ? 49
-		              : (type == 96) ? 512 : (type == 108) ? 288 : (type == 48) ? 64 : 0);
-		if (nn == 0) continue;			// 点・線分など、使わない要素型
-		if (nv < off + nn) continue;
+		const int nn = gmsh_type_nn(v[1]);
+		if (nn < 0) return 1;
+		if (nn == 0) continue;			// 点・線分
+		const int type = (int)v[1];
 		if (v1 && (v[4] != nn)) {
 			printf("*** mesh : element %d of type %d has %ld nodes in the $ELM line (expected %d)\n", e + 1, type, v[4], nn);
+			return 1;
+		}
+		if (nv < off + nn) {
+			printf("*** mesh : element %d of type %d has only %d of %d nodes\n", e + 1, type, nv - off, nn);
 			return 1;
 		}
 
@@ -937,19 +1166,16 @@ static int read_elements(FILE *fp, const int32_t *idmap, int32_t maxid, int v1)
 // この 2 つ目が要点で、$Entities を無視すると全要素の物理タグが 0 になり、
 // 材料も電極も割り当たらないまま「電極に節点が無い」で落ちる。
 
-#define MAXENT (4096)
-#define ENT_PMAX (8)
-
 typedef struct {
 	int dim;
 	long tag;
-	int phys;			// 物理タグ (無ければ 0)
-	int np;				// 物理タグの数 (ENT_PMAX まで) と全部の並び
-	int pt[ENT_PMAX];
+	int phys;
 } entity_t;
 
-static entity_t Ent[MAXENT];
-static int NEnt;
+// エンティティの物理タグの表 (1 行 = 物理タグ 1 つ。複数の物理グループに属するものは続けて並ぶ。数に上限は無い。固定長にしてあふれた分を捨てると、最後に並ぶ体積から
+// 物理タグが消えて黙って真空になる)
+static entity_t *Ent = NULL;
+static int NEnt, EntCap = 0;
 
 static int ent_phys(int dim, long tag)
 {
@@ -961,15 +1187,25 @@ static int ent_phys(int dim, long tag)
 }
 
 
-static void ent_add(int dim, long tag, int np, const int *pt)
+// 戻り値 0 = 正常。物理タグの無いものは表に入らない (見つからなければ 0 = 無し、と同じ。形状の点・曲線は数千個になり得る)
+static int ent_add(int dim, long tag, int phys)
 {
-	if (NEnt >= MAXENT) return;
+	if (NEnt == EntCap) {
+		const int cap = ((EntCap > 0) ? (2 * EntCap) : 256);
+		entity_t *p = (entity_t *)realloc(Ent, (size_t)cap * sizeof(entity_t));
+		if (p == NULL) {
+			printf("%s\n", "*** mesh : not enough memory for $Entities");
+			return 1;
+		}
+		Ent = p;
+		EntCap = cap;
+	}
 	Ent[NEnt].dim = dim;
 	Ent[NEnt].tag = tag;
-	Ent[NEnt].phys = ((np > 0) ? pt[0] : 0);
-	Ent[NEnt].np = ((np < ENT_PMAX) ? np : ENT_PMAX);
-	for (int i = 0; i < Ent[NEnt].np; i++) Ent[NEnt].pt[i] = pt[i];
+	Ent[NEnt].phys = phys;
 	NEnt++;
+
+	return 0;
 }
 
 
@@ -983,9 +1219,9 @@ static int elem_store_ent(int type, int dim, long tag, const int32_t *nd)
 {
 	if (dim == 2) {
 		for (int i = 0; i < NEnt; i++) {
-			if ((Ent[i].dim != dim) || (Ent[i].tag != tag) || (Ent[i].np < 2)) continue;
-			for (int k = 0; k < Ent[i].np; k++) {
-				if (elem_store(type, Ent[i].pt[k], nd)) return 1;
+			if ((Ent[i].dim != dim) || (Ent[i].tag != tag)) continue;
+			for (; (i < NEnt) && (Ent[i].dim == dim) && (Ent[i].tag == tag); i++) {
+				if (elem_store(type, Ent[i].phys, nd)) return 1;
 			}
 			return 0;
 		}
@@ -1015,11 +1251,10 @@ static int read_entities_v41(FILE *fp)
 			}
 			long np = 0;
 			if (fscanf(fp, "%ld", &np) != 1) return 1;
-			int pts[ENT_PMAX], k = 0;
 			for (long i = 0; i < np; i++) {
 				long pt = 0;
 				if (fscanf(fp, "%ld", &pt) != 1) return 1;
-				if (k < ENT_PMAX) pts[k++] = (int)pt;
+				if (ent_add(d, tag, (int)pt)) return 1;
 			}
 			// 境界エンティティの並び (点エンティティには無い)
 			if (d > 0) {
@@ -1030,7 +1265,6 @@ static int read_entities_v41(FILE *fp)
 					if (fscanf(fp, "%ld", &dummy) != 1) return 1;
 				}
 			}
-			ent_add(d, tag, k, pts);
 		}
 	}
 
@@ -1038,55 +1272,75 @@ static int read_entities_v41(FILE *fp)
 }
 
 
-static int read_nodes_v41(FILE *fp, int32_t **idmap, int32_t *maxid)
+// 4.1 の節点番号 (64 bit) を int32 に直して番号表を作る。戻り値は読み手と同じ
+static int nodes_idmap64(const int64_t *tags, int64_t mx, int32_t **idmap, int32_t *maxid)
 {
-	long nblk = 0, nn = 0, mn = 0, mx = 0;
+	int32_t *id = (int32_t *)malloc((size_t)NNode * sizeof(int32_t));
+	if (id == NULL) return MESH_TRUNC;
+	for (int i = 0; i < NNode; i++) {
+		const int64_t g = tags[i];
+		if ((g < 1) || (g > mx)) {
+			printf("*** mesh : invalid node number %lld (node %d of the file; the header says 1 to %lld)\n",
+				(long long)g, i + 1, (long long)mx);
+			free(id);
+			return 1;
+		}
+		id[i] = (int32_t)g;
+	}
 
-	if (fscanf(fp, "%ld %ld %ld %ld", &nblk, &nn, &mn, &mx) != 4) return 1;
-	if ((nn < 4) || (mx < 1)) {
-		printf("*** mesh : too few nodes (%ld)\n", nn);
+	const int ierr = nodes_idmap(id, NNode, idmap, maxid);
+	free(id);
+
+	return ierr;
+}
+
+
+// 4.1 の節点の節の頭 (個数と番号の上限) の検査。番号の上限は添字に使うので int32 に収まること
+static int node_header41(long long nn, long long mx)
+{
+	if ((mx < 1) || (mx >= INT32_MAX)) {
+		printf("*** mesh : invalid maximum node number %lld in $Nodes\n", mx);
 		return 1;
 	}
 
-	NNode = (int)nn;
-	Xp = (double *)malloc((size_t)nn * sizeof(double));
-	Yp = (double *)malloc((size_t)nn * sizeof(double));
-	Zp = (double *)malloc((size_t)nn * sizeof(double));
-	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
-	for (int32_t i = 0; i <= (int32_t)mx; i++) map[i] = -1;
+	return node_alloc(nn);
+}
 
-	long *tags = (long *)malloc((size_t)nn * sizeof(long));
-	int k = 0;
-	for (long b = 0; b < nblk; b++) {
-		long dim = 0, tag = 0, par = 0, cnt = 0;
-		if (fscanf(fp, "%ld %ld %ld %ld", &dim, &tag, &par, &cnt) != 4) {
-			free(map); free(tags); return 1;
+
+static int read_nodes_v41(FILE *fp, int32_t **idmap, int32_t *maxid)
+{
+	long long nblk = 0, nn = 0, mn = 0, mx = 0;
+
+	if (fscanf(fp, "%lld %lld %lld %lld", &nblk, &nn, &mn, &mx) != 4) return MESH_TRUNC;
+	if (node_header41(nn, mx)) return 1;
+
+	int64_t *tags = (int64_t *)malloc((size_t)nn * sizeof(int64_t));
+	if (tags == NULL) return MESH_TRUNC;
+	int ierr = 0;
+	long long k = 0;
+	for (long long b = 0; (b < nblk) && !ierr; b++) {
+		long long dim = 0, tag = 0, par = 0, cnt = 0;
+		if ((fscanf(fp, "%lld %lld %lld %lld", &dim, &tag, &par, &cnt) != 4)
+		 || (cnt < 0) || (cnt > (nn - k))) {
+			ierr = MESH_TRUNC;
+			break;
 		}
 		// ブロック内は「節点番号がまとめて、そのあと座標がまとめて」
-		if (k + cnt > nn) { free(map); free(tags); return 1; }
-		for (long i = 0; i < cnt; i++) {
-			if (fscanf(fp, "%ld", &tags[k + i]) != 1) { free(map); free(tags); return 1; }
+		for (long long i = 0; (i < cnt) && !ierr; i++) {
+			long long g = 0;
+			if (fscanf(fp, "%lld", &g) != 1) ierr = MESH_TRUNC;
+			tags[k + i] = g;
 		}
-		for (long i = 0; i < cnt; i++) {
-			if (fscanf(fp, "%lf %lf %lf", &Xp[k + i], &Yp[k + i], &Zp[k + i]) != 3) {
-				free(map); free(tags); return 1;
-			}
+		for (long long i = 0; (i < cnt) && !ierr; i++) {
+			if (fscanf(fp, "%lf %lf %lf", &Xp[k + i], &Yp[k + i], &Zp[k + i]) != 3) ierr = MESH_TRUNC;
 		}
-		k += (int)cnt;
+		k += cnt;
 	}
-	if (k != nn) { free(map); free(tags); return 1; }
-
-	for (int i = 0; i < NNode; i++) {
-		const long g = tags[i];
-		if ((g < 1) || (g > mx)) { free(map); free(tags); return 1; }
-		map[g] = i;
-	}
+	if (!ierr && (k != nn)) ierr = MESH_TRUNC;
+	if (!ierr) ierr = nodes_idmap64(tags, mx, idmap, maxid);
 	free(tags);
 
-	*idmap = map;
-	*maxid = (int32_t)mx;
-
-	return 0;
+	return ierr;
 }
 
 
@@ -1094,34 +1348,24 @@ static int read_elements_v41(FILE *fp, const int32_t *idmap, int32_t maxid)
 {
 	long nblk = 0, ne = 0, mn = 0, mx = 0;
 
-	if (fscanf(fp, "%ld %ld %ld %ld", &nblk, &ne, &mn, &mx) != 4) return 1;
+	if (fscanf(fp, "%ld %ld %ld %ld", &nblk, &ne, &mn, &mx) != 4) return MESH_TRUNC;
 
 	elem_reset();
 
 	for (long b = 0; b < nblk; b++) {
 		long dim = 0, tag = 0, type = 0, cnt = 0;
-		if (fscanf(fp, "%ld %ld %ld %ld", &dim, &tag, &type, &cnt) != 4) return 1;
+		if (fscanf(fp, "%ld %ld %ld %ld", &dim, &tag, &type, &cnt) != 4) return MESH_TRUNC;
+		if (cnt < 0) return MESH_TRUNC;
 
-		const int nn = ((type == 4) ? 4 : (type == 11) ? 10 : (type == 29) ? 20 : (type == 30) ? 35 : (type == 31) ? 56 : (type == 71) ? 84 : (type == 72) ? 120
-		              : (type == 2) ? 3 : (type == 9) ? 6 : (type == 21) ? 10 : (type == 23) ? 15 : (type == 25) ? 21
-		              : (type == 42) ? 28 : (type == 43) ? 36
-		              : (type == 5) ? 8 : (type == 3) ? 4 : (type == 6) ? 6
-		              : (type == 7) ? 5
-		              : (type == 12) ? 27 : (type == 17) ? 20
-		              : (type == 13) ? 18 : (type == 18) ? 15
-		              : (type == 10) ? 9 : (type == 16) ? 8
-		              : (type == 92) ? 64 : (type == 90) ? 40 : (type == 36) ? 16
-		              : (type == 93) ? 125 : (type == 91) ? 75 : (type == 37) ? 25
-		              : (type == 94) ? 216 : (type == 106) ? 126 : (type == 38) ? 36
-		              : (type == 95) ? 343 : (type == 107) ? 196 : (type == 47) ? 49
-		              : (type == 96) ? 512 : (type == 108) ? 288 : (type == 48) ? 64 : 0);
+		const int nn = (((dim <= 1) && !gmsh_type_used(type)) ? 0 : gmsh_type_nn(type));
+		if (nn < 0) return 1;
 		// 物理タグはエンティティ側にある (2.2 と違い要素の行には無い)
 
 		for (long e = 0; e < cnt; e++) {
 			long etag = 0;
-			if (fscanf(fp, "%ld", &etag) != 1) return 1;
+			if (fscanf(fp, "%ld", &etag) != 1) return MESH_TRUNC;
 			if (nn == 0) {
-				// 使わない要素型 (点・線分など)。節点数が分からないので
+				// 使わない要素型 (点・線分)。節点数が分からないので
 				// 行末まで読み飛ばす
 				int c;
 				while (((c = fgetc(fp)) != EOF) && (c != '\n')) ;
@@ -1130,7 +1374,7 @@ static int read_elements_v41(FILE *fp, const int32_t *idmap, int32_t maxid)
 			int32_t nd[ELEM_NMAX];
 			for (int l = 0; l < nn; l++) {
 				long g = 0;
-				if (fscanf(fp, "%ld", &g) != 1) return 1;
+				if (fscanf(fp, "%ld", &g) != 1) return MESH_TRUNC;
 				if ((g < 0) || (g > maxid) || (idmap[g] < 0)) {
 					printf("*** mesh : element %ld refers to an unknown node %ld\n", etag, g);
 					return 1;
@@ -1175,44 +1419,6 @@ ASCII では 1 要素 1 行なので行末まで飛ばせば済むが、バイ�
 「知らない型は読み飛ばせない」。
 */
 
-// Gmsh の要素型 -> 節点数 (1..31)。0 は「未知」
-static const int GMSH_NNODE[32] = {
-	0,  2,  3,  4,  4,  8,  6,  5,  3,  6,  9,		//  0..10
-	10, 27, 18, 14,  1,  8, 20, 15, 13,  9,			// 11..20
-	10, 12, 15, 15, 21,  4,  5,  6, 20, 35,			// 21..30
-	56												// 31
-};
-
-static int gmsh_nnode(long type)
-{
-	// 3 次の六面体・角柱・四角形 (表の外の番号)
-	if (type == 92) return 64;
-	if (type == 90) return 40;
-	if (type == 36) return 16;
-	if (type == 93) return 125;
-	if (type == 91) return 75;
-	if (type == 37) return 25;
-	// 5 次の六面体・角柱・四角形
-	if (type == 94) return 216;
-	if (type == 106) return 126;
-	if (type == 38) return 36;
-	if (type == 95) return 343;
-	if (type == 96) return 512;
-	if (type == 107) return 196;
-	if (type == 108) return 288;
-	if (type == 47) return 49;
-	if (type == 48) return 64;
-	// 6 次 / 7 次の四面体・三角形
-	if (type == 71) return 84;
-	if (type == 72) return 120;
-	if (type == 42) return 28;
-	if (type == 43) return 36;
-	if ((type < 1) || (type > 31)) return 0;
-
-	return GMSH_NNODE[type];
-}
-
-
 // 別のエンディアンのファイル ($MeshFormat の直後の int32 が 1 をバイト順を逆にした値) なら 1。数値はすべて w バイトの単位で
 // 読み込み後に並べ替える (int32 / size_t / double。gmsh の書き出しはどれも自然な幅のまま並べるだけなので単位で入れ替えれば済む)
 static int BinSwap = 0;
@@ -1253,46 +1459,26 @@ static int read_nodes_bin22(FILE *fp, int32_t **idmap, int32_t *maxid)
 {
 	char line[MESH_LINE];
 
-	if (fgets(line, sizeof(line), fp) == NULL) return 1;
-	const int nn = atoi(line);
-	if (nn < 4) {
-		printf("*** mesh : too few nodes (%d)\n", nn);
-		return 1;
-	}
+	if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
+	if (node_alloc(strtoll(line, NULL, 10))) return 1;
 
-	NNode = nn;
-	Xp = (double *)malloc((size_t)nn * sizeof(double));
-	Yp = (double *)malloc((size_t)nn * sizeof(double));
-	Zp = (double *)malloc((size_t)nn * sizeof(double));
-
-	int32_t *id = (int32_t *)malloc((size_t)nn * sizeof(int32_t));
-	int32_t mx = 0;
-	for (int i = 0; i < nn; i++) {
+	int32_t *id = (int32_t *)malloc((size_t)NNode * sizeof(int32_t));
+	if (id == NULL) return MESH_TRUNC;
+	for (int i = 0; i < NNode; i++) {
 		double xyz[3];
 		if (rd_i32(fp, &id[i]) || rd_arr(fp, xyz, 3, sizeof(double))) {
 			printf("*** mesh : truncated binary node %d\n", i + 1);
 			free(id);
 			return 1;
 		}
-		if (id[i] > mx) mx = id[i];
 		Xp[i] = xyz[0];
 		Yp[i] = xyz[1];
 		Zp[i] = xyz[2];
 	}
-	if (mx < 1) {
-		free(id);
-		return 1;
-	}
-
-	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
-	for (int32_t i = 0; i <= mx; i++) map[i] = -1;
-	for (int i = 0; i < nn; i++) map[id[i]] = i;
+	const int ierr = nodes_idmap(id, NNode, idmap, maxid);
 	free(id);
 
-	*idmap = map;
-	*maxid = mx;
-
-	return 0;
+	return ierr;
 }
 
 
@@ -1301,7 +1487,7 @@ static int read_elements_bin22(FILE *fp, const int32_t *idmap, int32_t maxid)
 {
 	char line[MESH_LINE];
 
-	if (fgets(line, sizeof(line), fp) == NULL) return 1;
+	if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
 	const long ne = atol(line);
 
 	elem_reset();
@@ -1324,28 +1510,22 @@ static int read_elements_bin22(FILE *fp, const int32_t *idmap, int32_t maxid)
 			printf("%s\n", "*** mesh : binary element blocks overrun the count");
 			return 1;
 		}
-		const int use = ((type == 4) || (type == 11) || (type == 2) || (type == 9)
-		              || (type == 29) || (type == 21) || (type == 30) || (type == 23) || (type == 31) || (type == 25)
-		              || (type == 71) || (type == 42) || (type == 72) || (type == 43)
-		              || (type == 5) || (type == 3) || (type == 6) || (type == 7)
-		              || (type == 12) || (type == 17) || (type == 13) || (type == 18)
-		              || (type == 10) || (type == 16) || (type == 92) || (type == 90) || (type == 36)
-		              || (type == 93) || (type == 91) || (type == 37) || (type == 94) || (type == 106) || (type == 38)
-	     || (type == 95) || (type == 96) || (type == 107) || (type == 108) || (type == 47) || (type == 48));
+		const int use = gmsh_type_nn(type);			// 0 = 点・線分
+		if (use < 0) return 1;
 
 		for (long e = 0; e < cnt; e++) {
 			int32_t etag = 0;
-			if (rd_i32(fp, &etag)) return 1;
+			if (rd_i32(fp, &etag)) return MESH_TRUNC;
 			int tag = 0;
 			for (long t = 0; t < ntag; t++) {
 				int32_t v = 0;
-				if (rd_i32(fp, &v)) return 1;
+				if (rd_i32(fp, &v)) return MESH_TRUNC;
 				if (t == 0) tag = (int)v;		// 1 つ目が物理タグ
 			}
 			int32_t nd[ELEM_NMAX];
 			for (int l = 0; l < nn; l++) {
 				int32_t g = 0;
-				if (rd_i32(fp, &g)) return 1;
+				if (rd_i32(fp, &g)) return MESH_TRUNC;
 				if (!use) continue;				// 使わない型は読み捨てる
 				if ((g < 0) || (g > maxid) || (idmap[g] < 0)) {
 					printf("*** mesh : element %d refers to an unknown node %d\n",
@@ -1381,11 +1561,10 @@ static int read_entities_bin41(FILE *fp)
 			if (rd_i32(fp, &tag) || rd_arr(fp, b, (size_t)nb, sizeof(double))) return 1;
 			int64_t np = 0;
 			if (rd_i64(fp, &np)) return 1;
-			int pts[ENT_PMAX], k = 0;
 			for (int64_t i = 0; i < np; i++) {
 				int32_t pt = 0;
 				if (rd_i32(fp, &pt)) return 1;
-				if (k < ENT_PMAX) pts[k++] = (int)pt;
+				if (ent_add(d, tag, (int)pt)) return 1;
 			}
 			if (d > 0) {
 				int64_t nbd = 0;
@@ -1395,7 +1574,6 @@ static int read_entities_bin41(FILE *fp)
 					if (rd_i32(fp, &dummy)) return 1;
 				}
 			}
-			ent_add(d, tag, k, pts);
 		}
 	}
 
@@ -1408,59 +1586,39 @@ static int read_nodes_bin41(FILE *fp, int32_t **idmap, int32_t *maxid)
 {
 	int64_t nblk = 0, nn = 0, mn = 0, mx = 0;
 
-	if (rd_i64(fp, &nblk) || rd_i64(fp, &nn) || rd_i64(fp, &mn) || rd_i64(fp, &mx)) return 1;
-	if ((nn < 4) || (mx < 1) || (mx > INT32_MAX)) {
-		printf("*** mesh : too few nodes (%lld)\n", (long long)nn);
-		return 1;
-	}
-
-	NNode = (int)nn;
-	Xp = (double *)malloc((size_t)nn * sizeof(double));
-	Yp = (double *)malloc((size_t)nn * sizeof(double));
-	Zp = (double *)malloc((size_t)nn * sizeof(double));
-	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
-	for (int32_t i = 0; i <= (int32_t)mx; i++) map[i] = -1;
+	if (rd_i64(fp, &nblk) || rd_i64(fp, &nn) || rd_i64(fp, &mn) || rd_i64(fp, &mx)) return MESH_TRUNC;
+	if (node_header41((long long)nn, (long long)mx)) return 1;
 
 	int64_t *tags = (int64_t *)malloc((size_t)nn * sizeof(int64_t));
-	int k = 0;
-	for (int64_t b = 0; b < nblk; b++) {
+	if (tags == NULL) return MESH_TRUNC;
+	int ierr = 0;
+	int64_t k = 0;
+	for (int64_t b = 0; (b < nblk) && !ierr; b++) {
 		int32_t dim = 0, tag = 0, par = 0;
 		int64_t cnt = 0;
-		if (rd_i32(fp, &dim) || rd_i32(fp, &tag) || rd_i32(fp, &par) || rd_i64(fp, &cnt)
-		 || (cnt < 0) || ((k + cnt) > nn)) {
-			free(map); free(tags);
-			return 1;
-		}
 		// ブロック内は「節点番号がまとめて、そのあと座標がまとめて」
-		if (rd_arr(fp, &tags[k], (size_t)cnt, sizeof(int64_t))) {
-			free(map); free(tags);
-			return 1;
+		if (rd_i32(fp, &dim) || rd_i32(fp, &tag) || rd_i32(fp, &par) || rd_i64(fp, &cnt)
+		 || (cnt < 0) || (cnt > (nn - k)) || rd_arr(fp, &tags[k], (size_t)cnt, sizeof(int64_t))) {
+			ierr = MESH_TRUNC;
+			break;
 		}
 		for (int64_t i = 0; i < cnt; i++) {
 			double xyz[3];
 			if (rd_arr(fp, xyz, 3, sizeof(double))) {
-				free(map); free(tags);
-				return 1;
+				ierr = MESH_TRUNC;
+				break;
 			}
 			Xp[k + i] = xyz[0];
 			Yp[k + i] = xyz[1];
 			Zp[k + i] = xyz[2];
 		}
-		k += (int)cnt;
+		k += cnt;
 	}
-	if (k != nn) { free(map); free(tags); return 1; }
-
-	for (int i = 0; i < NNode; i++) {
-		const int64_t g = tags[i];
-		if ((g < 1) || (g > mx)) { free(map); free(tags); return 1; }
-		map[g] = i;
-	}
+	if (!ierr && (k != nn)) ierr = MESH_TRUNC;
+	if (!ierr) ierr = nodes_idmap64(tags, mx, idmap, maxid);
 	free(tags);
 
-	*idmap = map;
-	*maxid = (int32_t)mx;
-
-	return 0;
+	return ierr;
 }
 
 
@@ -1469,7 +1627,7 @@ static int read_elements_bin41(FILE *fp, const int32_t *idmap, int32_t maxid)
 {
 	int64_t nblk = 0, ne = 0, mn = 0, mx = 0;
 
-	if (rd_i64(fp, &nblk) || rd_i64(fp, &ne) || rd_i64(fp, &mn) || rd_i64(fp, &mx)) return 1;
+	if (rd_i64(fp, &nblk) || rd_i64(fp, &ne) || rd_i64(fp, &mn) || rd_i64(fp, &mx)) return MESH_TRUNC;
 
 	elem_reset();
 
@@ -1488,22 +1646,16 @@ static int read_elements_bin41(FILE *fp, const int32_t *idmap, int32_t maxid)
 			return 1;
 		}
 		// 物理タグはエンティティ側にある (2.2 と違い要素には無い)
-		const int use = ((type == 4) || (type == 11) || (type == 2) || (type == 9)
-		              || (type == 29) || (type == 21) || (type == 30) || (type == 23) || (type == 31) || (type == 25)
-		              || (type == 71) || (type == 42) || (type == 72) || (type == 43)
-		              || (type == 5) || (type == 3) || (type == 6) || (type == 7)
-		              || (type == 12) || (type == 17) || (type == 13) || (type == 18)
-		              || (type == 10) || (type == 16) || (type == 92) || (type == 90) || (type == 36)
-		              || (type == 93) || (type == 91) || (type == 37) || (type == 94) || (type == 106) || (type == 38)
-	     || (type == 95) || (type == 96) || (type == 107) || (type == 108) || (type == 47) || (type == 48));
+		const int use = gmsh_type_nn(type);			// 0 = 点・線分
+		if (use < 0) return 1;
 
 		for (int64_t e = 0; e < cnt; e++) {
 			int64_t etag = 0;
-			if (rd_i64(fp, &etag)) return 1;
+			if (rd_i64(fp, &etag)) return MESH_TRUNC;
 			int32_t nd[ELEM_NMAX];
 			for (int l = 0; l < nn; l++) {
 				int64_t g = 0;
-				if (rd_i64(fp, &g)) return 1;
+				if (rd_i64(fp, &g)) return MESH_TRUNC;
 				if (!use) continue;
 				if ((g < 0) || (g > maxid) || (idmap[g] < 0)) {
 					printf("*** mesh : element %lld refers to an unknown node %lld\n",
@@ -1545,19 +1697,6 @@ gmsh 4.15.2 に `Mesh.MshFileVersion = 3` で書かせたファイルを分類�
 節点数を行が持つので、知らない型 (点・線分) はバイナリでも読み飛ばせる。
 */
 
-// 使う要素型 (3 次元要素と境界面)。2.2 のバイナリの読み手と同じ集合
-static int gmsh_type_used(long type)
-{
-	return ((type == 4) || (type == 11) || (type == 2) || (type == 9)
-	     || (type == 29) || (type == 21) || (type == 30) || (type == 23) || (type == 31) || (type == 25)
-	     || (type == 71) || (type == 42) || (type == 72) || (type == 43)
-	     || (type == 5) || (type == 3) || (type == 6) || (type == 7)
-	     || (type == 12) || (type == 17) || (type == 13) || (type == 18)
-	     || (type == 10) || (type == 16) || (type == 92) || (type == 90) || (type == 36)
-	     || (type == 93) || (type == 91) || (type == 37) || (type == 94) || (type == 106) || (type == 38)
-	     || (type == 95) || (type == 96) || (type == 107) || (type == 108) || (type == 47) || (type == 48));
-}
-
 // 使う要素型の次元 (物理タグをエンティティから引くのに要る)
 static int gmsh_type_dim(long type)
 {
@@ -1590,33 +1729,13 @@ static int read_entities_v3(FILE *fp)
 			}
 			long np = 0;
 			if (fscanf(fp, "%ld", &np) != 1) return 1;
-			int pts[ENT_PMAX], k = 0;
 			for (long i = 0; i < np; i++) {
 				long pt = 0;
 				if (fscanf(fp, "%ld", &pt) != 1) return 1;
-				if (k < ENT_PMAX) pts[k++] = (int)pt;
+				if (ent_add(d, tag, (int)pt)) return 1;
 			}
-			ent_add(d, tag, k, pts);
 		}
 	}
-
-	return 0;
-}
-
-
-// 節点の番号表を作る (2.2 / 3.0 共通の後始末)
-static int nodes_idmap(int32_t *id, int nn, int32_t **idmap, int32_t *maxid)
-{
-	int32_t mx = 0;
-	for (int i = 0; i < nn; i++) {
-		if (id[i] < 1) return 1;
-		if (id[i] > mx) mx = id[i];
-	}
-	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
-	for (int32_t i = 0; i <= mx; i++) map[i] = -1;
-	for (int i = 0; i < nn; i++) map[id[i]] = i;
-	*idmap = map;
-	*maxid = mx;
 
 	return 0;
 }
@@ -1627,19 +1746,12 @@ static int read_nodes_v3(FILE *fp, int bin, int32_t **idmap, int32_t *maxid)
 {
 	char line[MESH_LINE];
 
-	if (fgets(line, sizeof(line), fp) == NULL) return 1;
-	const long nn = atol(line);
-	if ((nn < 4) || (nn >= INT32_MAX)) {
-		printf("*** mesh : too few nodes (%ld)\n", nn);
-		return 1;
-	}
+	if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
+	if (node_alloc(strtoll(line, NULL, 10))) return 1;
 
-	NNode = (int)nn;
-	Xp = (double *)malloc((size_t)nn * sizeof(double));
-	Yp = (double *)malloc((size_t)nn * sizeof(double));
-	Zp = (double *)malloc((size_t)nn * sizeof(double));
-	int32_t *id = (int32_t *)malloc((size_t)nn * sizeof(int32_t));
-	for (long i = 0; i < nn; i++) {
+	int32_t *id = (int32_t *)malloc((size_t)NNode * sizeof(int32_t));
+	if (id == NULL) return MESH_TRUNC;
+	for (long i = 0; i < NNode; i++) {
 		if (bin) {
 			double xyz[3];
 			int32_t ent = 0;
@@ -1670,24 +1782,6 @@ static int read_nodes_v3(FILE *fp, int bin, int32_t **idmap, int32_t *maxid)
 }
 
 
-// バイナリの節の直後が終わりの行であること (並びの読み違いを黙って通さない)
-static int bin_section_end(FILE *fp, const char *tag)
-{
-	int c;
-	while (((c = fgetc(fp)) == '\n') || (c == '\r')) ;
-	if (c == EOF) return 1;
-	ungetc(c, fp);
-	char line[MESH_LINE];
-	if ((fgets(line, sizeof(line), fp) == NULL) || strncmp(line, tag, strlen(tag))) {
-		printf("*** mesh : unexpected binary layout before %s (only gmsh's MSH 3.0 without parametric "
-			"coordinates is supported)\n", tag);
-		return 1;
-	}
-
-	return 0;
-}
-
-
 // 要素 (3.0)。bin = 1 ならバイナリ
 static int read_elements_v3(FILE *fp, int bin, const int32_t *idmap, int32_t maxid)
 {
@@ -1695,10 +1789,11 @@ static int read_elements_v3(FILE *fp, int bin, const int32_t *idmap, int32_t max
 
 	if (bin) {
 		char line[MESH_LINE];
-		if (fgets(line, sizeof(line), fp) == NULL) return 1;
+		if (fgets(line, sizeof(line), fp) == NULL) return MESH_TRUNC;
 		ne = atol(line);
 	}
-	else if (fscanf(fp, "%ld", &ne) != 1) return 1;
+	else if (fscanf(fp, "%ld", &ne) != 1) return MESH_TRUNC;
+	if (ne < 0) return MESH_TRUNC;
 
 	elem_reset();
 
@@ -1713,11 +1808,12 @@ static int read_elements_v3(FILE *fp, int bin, const int32_t *idmap, int32_t max
 				}
 				hdr[k] = v;
 			}
-			else if (fscanf(fp, "%ld", &hdr[k]) != 1) return 1;
+			else if (fscanf(fp, "%ld", &hdr[k]) != 1) return MESH_TRUNC;
 		}
 		const long etag = hdr[0], type = hdr[1], ent = hdr[2], nv = hdr[3];
-		const int use = gmsh_type_used(type);
-		if ((nv < 1) || (nv > ELEM_NMAX) || (use && (nv != gmsh_nnode(type)))) {
+		const int use = gmsh_type_nn(type);			// 0 = 点・線分
+		if (use < 0) return 1;
+		if ((nv < 1) || (nv > ELEM_NMAX) || (use && (nv != use))) {
 			printf("*** mesh : element %ld of type %ld has %ld nodes\n", etag, type, nv);
 			return 1;
 		}
@@ -1726,10 +1822,10 @@ static int read_elements_v3(FILE *fp, int bin, const int32_t *idmap, int32_t max
 			long g = 0;
 			if (bin) {
 				int32_t v = 0;
-				if (rd_i32(fp, &v)) return 1;
+				if (rd_i32(fp, &v)) return MESH_TRUNC;
 				g = v;
 			}
-			else if (fscanf(fp, "%ld", &g) != 1) return 1;
+			else if (fscanf(fp, "%ld", &g) != 1) return MESH_TRUNC;
 			if (!use) continue;				// 使わない型 (点・線分) は読み捨てる
 			if ((g < 0) || (g > maxid) || (idmap[g] < 0)) {
 				printf("*** mesh : element %ld refers to an unknown node %ld\n", etag, g);
@@ -1758,6 +1854,7 @@ static int mesh_read_binary(const char *fname, int v41, int v3)
 	int32_t maxid = 0;
 	int ierr = 0;
 	int have_nodes = 0, have_elements = 0;
+	const char *sec = "$MeshFormat";		// 読んでいる節 (途中で切れたときの表示)
 
 	NEnt = 0;
 	BinSwap = 0;
@@ -1770,10 +1867,10 @@ static int mesh_read_binary(const char *fname, int v41, int v3)
 
 	while (fgets(line, sizeof(line), fp) != NULL) {
 		if      (!strncmp(line, "$MeshFormat", 11)) {
-			if (fgets(line, sizeof(line), fp) == NULL) { ierr = 1; break; }
+			if (fgets(line, sizeof(line), fp) == NULL) { ierr = MESH_TRUNC; break; }
 			double ver = 0;
 			long bin = 0, sz = 0;
-			if (sscanf(line, "%lf %ld %ld", &ver, &bin, &sz) != 3) { ierr = 1; break; }
+			if (sscanf(line, "%lf %ld %ld", &ver, &bin, &sz) != 3) { ierr = MESH_TRUNC; break; }
 			if (sz != 8) {
 				printf("*** mesh : the binary file uses %ld-byte floats "
 					"(only 8 is supported)\n", sz);
@@ -1782,7 +1879,7 @@ static int mesh_read_binary(const char *fname, int v41, int v3)
 			}
 			// 直後の int32 が 1 なら同じエンディアン、バイト順を逆にした 1 (0x01000000) なら別のエンディアン
 			int32_t one = 0;
-			if (rd_i32(fp, &one)) { ierr = 1; break; }
+			if (rd_i32(fp, &one)) { ierr = MESH_TRUNC; break; }
 			if (one != 1) {
 				int32_t sw = one;
 				swap_items(&sw, 1, 4);
@@ -1827,21 +1924,25 @@ static int mesh_read_binary(const char *fname, int v41, int v3)
 			}
 		}
 		else if (!strncmp(line, "$Nodes", 6)) {
-			ierr = (v3 ? (read_nodes_v3(fp, 1, &idmap, &maxid) || bin_section_end(fp, "$EndNodes"))
+			sec = "$Nodes";
+			ierr = (v3 ? read_nodes_v3(fp, 1, &idmap, &maxid)
 			      : v41 ? read_nodes_bin41(fp, &idmap, &maxid)
 			            : read_nodes_bin22(fp, &idmap, &maxid));
+			if (!ierr) ierr = section_end(fp, "$EndNodes");
 			if (ierr) break;
 			have_nodes = 1;
 		}
 		else if (!strncmp(line, "$Elements", 9)) {
-			if (!have_nodes) {
-				printf("%s\n", "*** mesh : $Elements before $Nodes");
+			if (!have_nodes || have_elements) {
+				printf("*** mesh : %s\n", (have_nodes ? "the file has more than one $Elements section" : "$Elements before $Nodes"));
 				ierr = 1;
 				break;
 			}
-			ierr = (v3 ? (read_elements_v3(fp, 1, idmap, maxid) || bin_section_end(fp, "$EndElements"))
+			sec = "$Elements";
+			ierr = (v3 ? read_elements_v3(fp, 1, idmap, maxid)
 			      : v41 ? read_elements_bin41(fp, idmap, maxid)
 			            : read_elements_bin22(fp, idmap, maxid));
+			if (!ierr) ierr = section_end(fp, "$EndElements");
 			if (ierr) break;
 			have_elements = 1;
 		}
@@ -1849,6 +1950,7 @@ static int mesh_read_binary(const char *fname, int v41, int v3)
 
 	fclose(fp);
 	free(idmap);
+	if (ierr == MESH_TRUNC) printf("*** mesh : %s is truncated or malformed in %s\n", fname, sec);
 	BinSwap = 0;
 
 	if (!ierr && (!have_nodes || !have_elements)) {
@@ -1867,6 +1969,7 @@ int mesh_read(const char *fname)
 	int32_t maxid = 0;
 	int ierr = 0;
 	int have_nodes = 0, have_elements = 0;
+	const char *sec = "$MeshFormat";		// 読んでいる節 (途中で切れたときの表示)
 	int v41 = 0, v3 = 0;
 
 	NEnt = 0;
@@ -1912,37 +2015,45 @@ int mesh_read(const char *fname)
 			}
 		}
 		else if (!strncmp(line, "$Nodes", 6)) {
+			sec = "$Nodes";
 			ierr = (v3 ? read_nodes_v3(fp, 0, &idmap, &maxid)
 			      : v41 ? read_nodes_v41(fp, &idmap, &maxid)
 			            : read_nodes(fp, &idmap, &maxid));
+			if (!ierr) ierr = section_end(fp, "$EndNodes");
 			if (ierr) break;
 			have_nodes = 1;
 		}
 		else if (!strncmp(line, "$Elements", 9)) {
-			if (!have_nodes) {
-				printf("%s\n", "*** mesh : $Elements before $Nodes");
+			if (!have_nodes || have_elements) {
+				printf("*** mesh : %s\n", (have_nodes ? "the file has more than one $Elements section" : "$Elements before $Nodes"));
 				ierr = 1;
 				break;
 			}
+			sec = "$Elements";
 			ierr = (v3 ? read_elements_v3(fp, 0, idmap, maxid)
 			      : v41 ? read_elements_v41(fp, idmap, maxid)
 			            : read_elements(fp, idmap, maxid, 0));
+			if (!ierr) ierr = section_end(fp, "$EndElements");
 			if (ierr) break;
 			have_elements = 1;
 		}
 		// Gmsh 1.x : $MeshFormat が無く、節は $NOD / $ELM (大文字。2.2 の $Nodes とは綴りが違う)。節点の行は 2.2 と同じ
 		else if (!strncmp(line, "$NOD", 4) && ((line[4] == '\n') || (line[4] == '\r') || (line[4] == '\0'))) {
+			sec = "$NOD";
 			ierr = read_nodes(fp, &idmap, &maxid);
+			if (!ierr) ierr = section_end(fp, "$ENDNOD");
 			if (ierr) break;
 			have_nodes = 1;
 		}
 		else if (!strncmp(line, "$ELM", 4) && ((line[4] == '\n') || (line[4] == '\r') || (line[4] == '\0'))) {
-			if (!have_nodes) {
-				printf("%s\n", "*** mesh : $ELM before $NOD");
+			if (!have_nodes || have_elements) {
+				printf("*** mesh : %s\n", (have_nodes ? "the file has more than one $ELM section" : "$ELM before $NOD"));
 				ierr = 1;
 				break;
 			}
+			sec = "$ELM";
 			ierr = read_elements(fp, idmap, maxid, 1);
+			if (!ierr) ierr = section_end(fp, "$ENDELM");
 			if (ierr) break;
 			have_elements = 1;
 		}
@@ -1950,6 +2061,7 @@ int mesh_read(const char *fname)
 
 	fclose(fp);
 	free(idmap);
+	if (ierr == MESH_TRUNC) printf("*** mesh : %s is truncated or malformed in %s\n", fname, sec);
 
 	if (!ierr && (!have_nodes || !have_elements)) {
 		printf("%s\n", "*** mesh : $Nodes or $Elements ($NOD / $ELM for Gmsh 1.x) is missing");
@@ -5265,6 +5377,122 @@ int pyr_grad_center(int e, double g[5][3])
 }
 
 
+// 積分点の det J の符号を 1 つずつ渡す。戻り値 1 = 0 か NaN か、要素の中で符号が変わった (裏返り)
+static int det_sign(double det, int *sgn)
+{
+	if (*sgn == 0) *sgn = ((det > 0) ? 1 : -1);
+
+	return !((det * (*sgn)) > 0);
+}
+
+
+static int elem_folded(const char *name, int e, int nen)
+{
+	printf("*** %s %d (%d-node) is degenerate or inverted (det J changes sign inside the element)\n",
+		name, e + 1, nen);
+
+	return 1;
+}
+
+
+/*
+六面体・角柱・ピラミッド (全次数) の裏返りの検査。**組み立ては積分点の det J の符号が揃わない要素を飛ばす**
+(hex_element 等が 1 を返す) ので、飛ばされた要素が穴になって黙って誤答になる (27 節点の六面体の箱で C -4.5%、
+実測)。組み立てと**同じ積分点**で全要素を先に見て弾く (高次の四面体は setup_unstruct で同じ検査をしている)。
+見るのは符号の一定性だけで、全部負 (節点の並びが逆) は通す。要素の行列は作らず、高次は局所座標での微分の表を
+次数ごとに一度だけ作る (6 次の六面体で積分点 343 x 節点 343)。戻り値 0 = 正常
+*/
+static int elem_sign_check(void)
+{
+	for (int e = 0; (HexNen == 8) && (e < NHex); e++) {
+		int sgn = 0;
+		for (int q = 0; q < 8; q++) {
+			double g[8][3], det = 0;
+			if (hex_shape(&Hex[(size_t)e * 8], q, g, &det) || det_sign(det, &sgn)) return elem_folded("hexahedron", e, 8);
+		}
+	}
+	for (int e = 0; (PrismNen == 6) && (e < NPrism); e++) {
+		int sgn = 0;
+		for (int q = 0; q < 6; q++) {
+			double g[6][3], det = 0;
+			if (prism_shape(&Prism[(size_t)e * 6], q, g, &det) || det_sign(det, &sgn)) return elem_folded("prism", e, 6);
+		}
+	}
+	for (int e = 0; e < NPyr; e++) {
+		int sgn = 0;
+		for (int q = 0; q < 8; q++) {
+			double g[5][3], det = 0;
+			if (pyr_shape(&Pyr[(size_t)e * 5], q, g, &det) || det_sign(det, &sgn)) return elem_folded("pyramid", e, 5);
+		}
+	}
+
+	// 高次の六面体 (kind = 0) と角柱 (kind = 1)
+	for (int kind = 0; kind < 2; kind++) {
+		const int ne = ((kind == 0) ? NHex : NPrism);
+		const int nen = ((kind == 0) ? HexNen : PrismNen);
+		if ((ne < 1) || (nen <= ((kind == 0) ? 8 : 6))) continue;
+
+		const int p = ((kind == 0) ? hexp_order(nen) : prismp_order(nen));
+		const int ng = (p ? (p + 1) : 3);			// 各方向の点数 (hex2_element / prism2_element と同じ)
+		const double *gx, *gw;
+		ho_gauss(ng, &gx, &gw);
+		double lam[QTRI_MAX][3], wq[QTRI_MAX];
+		int nt = ng * ng;
+		if (kind == 1) {
+			if (p) nt = tri_quad_pub(ng, lam, wq);
+			else { tri_quad(lam, wq); nt = NQTRI; }
+		}
+		const int nq = nt * ng;
+		double (*dn)[3] = (double (*)[3])malloc((size_t)nq * nen * sizeof(*dn));
+		double (*tmp)[3] = (double (*)[3])malloc((size_t)HEXP_NMAX * sizeof(*tmp));
+		if ((dn == NULL) || (tmp == NULL)) {
+			printf("%s\n", "*** mesh : not enough memory for the element check");
+			free(dn);
+			free(tmp);
+			return 1;
+		}
+		for (int q = 0; q < nq; q++) {
+			const int t = q / ng, k = q % ng;
+			if (kind == 0) hex2_dshape(nen, gx[t / ng], gx[t % ng], gx[k], tmp);
+			else           prism2_dshape(nen, lam[t][1], lam[t][2], gx[k], tmp);
+			memcpy(dn[(size_t)q * nen], tmp, (size_t)nen * sizeof(*dn));
+		}
+		free(tmp);
+
+		int bad = -1;
+		for (int e = 0; (e < ne) && (bad < 0); e++) {
+			int32_t nd[ELEM_NMAX];
+			if (kind == 0) hex_nodes(e, nd);
+			else           prism_nodes(e, nd);
+			int sgn = 0;
+			for (int q = 0; q < nq; q++) {
+				double (*d)[3] = &dn[(size_t)q * nen];
+				double jm[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+				for (int a = 0; a < nen; a++) {
+					const double x = Xp[nd[a]], y = Yp[nd[a]], z = Zp[nd[a]];
+					for (int j = 0; j < 3; j++) {
+						jm[0][j] += x * d[a][j];
+						jm[1][j] += y * d[a][j];
+						jm[2][j] += z * d[a][j];
+					}
+				}
+				const double det = (jm[0][0] * ((jm[1][1] * jm[2][2]) - (jm[1][2] * jm[2][1])))
+				                 - (jm[0][1] * ((jm[1][0] * jm[2][2]) - (jm[1][2] * jm[2][0])))
+				                 + (jm[0][2] * ((jm[1][0] * jm[2][1]) - (jm[1][1] * jm[2][0])));
+				if (det_sign(det, &sgn)) {
+					bad = e;
+					break;
+				}
+			}
+		}
+		free(dn);
+		if (bad >= 0) return elem_folded(((kind == 0) ? "hexahedron" : "prism"), bad, nen);
+	}
+
+	return 0;
+}
+
+
 /*
 混在格子の自己検証 (線形場の恒等式)。
 
@@ -7784,7 +8012,7 @@ int tri_edge_point(int e, int32_t a, int32_t b, double s, int32_t nd[TRI_NMAX], 
 }
 
 
-// 2 次 / 3 次三角形の面積 (等パラメトリック写像で積分する)
+// 高次の三角形の面積 (等パラメトリック写像で積分する)。0 = 退化か裏返り (積分点の det の符号が揃わない)
 double tri6_area(int e)
 {
 	int32_t nd[TRI_NMAX];
@@ -7792,10 +8020,13 @@ double tri6_area(int e)
 	if (nen < 6) return 0;
 
 	double lam[NQTRI3][3], wq[NQTRI3], a = 0;
+	int sgn = 0;
 	const int nq = tri_quad_ord(lam, wq);
 	for (int q = 0; q < nq; q++) {
 		double gn[TRI_NMAX][2], det;
 		if (tri6_grad(nd, nen, lam[q], gn, &det)) return 0;
+		if (sgn == 0) sgn = ((det > 0) ? 1 : -1);
+		if (!((det * sgn) > 0)) return 0;		// 裏返り (|det| で積分すると黙って誤答になる)
 		a += wq[q] * fabs(det);
 	}
 

@@ -100,6 +100,57 @@ static void ja_alloc(int hysteresis, int64_t ncell)
 }
 
 
+/*
+region の物理タグと格子のタグの突き合わせ。region の無い要素は真空 (材料 0) になるだけなので、綴り違いのタグに
+気づけるよう両方向に知らせる (真空のまま残すのは正しい使い方なので止めない)。断面 2 次元では電極 (導体の断面) の
+三角形は region が無くてよい
+*/
+static void region_tag_warn(int ne, int (*tag)(int))
+{
+	int used[MAXTAGMAP], utag[MAXTAGMAP], ucnt[MAXTAGMAP];
+	int nu = 0, nother = 0;
+	for (int q = 0; q < NRegion; q++) used[q] = 0;
+	for (int e = 0; e < ne; e++) {
+		const int t = tag(e);
+		int hit = 0;
+		for (int q = 0; q < NRegion; q++) {
+			if (t == RegionTag[q]) hit = used[q] = 1;
+		}
+		for (int q = 0; (MeshDim == 2) && (q < NElectrode); q++) {
+			if (t == ElecTag[q]) hit = 1;
+		}
+		if (hit) continue;
+		int u = 0;
+		while ((u < nu) && (utag[u] != t)) u++;
+		if (u < nu) ucnt[u]++;
+		else if (nu < MAXTAGMAP) { utag[nu] = t; ucnt[nu++] = 1; }
+		else nother++;
+	}
+	for (int q = 0; q < NRegion; q++) {
+		if (!used[q]) {
+			input_warn("region : no element of the mesh has the physical tag %d", RegionTag[q]);
+		}
+	}
+	// 1 件ずつ出すのは 4 つまで
+	for (int u = 0; u < nu; u++) {
+		if (u < 4) {
+			input_warn("%d elements with the physical tag %d have no region line and are treated as "
+				"vacuum (write \"region = %d 0\" if this is intended)", ucnt[u], utag[u], utag[u]);
+		}
+		else nother += ucnt[u];
+	}
+	if (nother > 0) {
+		input_warn("%d more elements with other physical tags have no region line and are treated as vacuum", nother);
+	}
+}
+
+
+static int tri_tag(int e)
+{
+	return TriTag[e];
+}
+
+
 static int setup_tri2d(void)
 {
 	// 断面 2 次元の格子で解けるのは M / F だけ
@@ -176,6 +227,7 @@ static int setup_tri2d(void)
 		}
 		TriArea[e] = area;
 	}
+	region_tag_warn(NTri, tri_tag);
 
 	// 導体の断面積。2 次元では線路長 1 m あたりで扱う
 	for (int p = 0; p < MAXPORT; p++) CondArea[p] = 0;
@@ -351,6 +403,15 @@ static int setup_unstruct(void)
 			"no pyramids)");
 		return 1;
 	}
+	// 1 次の格子の自己検証 (E) も線形の材料だけ (高次は上で弾いている)
+	if ((Analysis & ANALYSIS_E) && !(Analysis & ANALYSIS_A)) {
+		for (int m = 0; m < NMaterial; m++) {
+			if (Material[m].ja.on || (Material[m].nbh[0] > 0)) {
+				printf("*** analysis E (edge self test) supports linear materials only (bh / ja on material %d)\n", m);
+				return 1;
+			}
+		}
+	}
 	// 10 節点の四面体も組み立てで積分点の det J の符号が揃わない要素を飛ばす (tet10_element が 1 を
 	// 返す) ので、同じく先に全要素を見て弾く。**内部の中間節点を要素の大きさの 1/4 ずらした格子で、
 	// 裏返った要素が黙って飛ばされ R が +8.7% になった** (実測。曲がった要素の 2 次の A の検査で踏んだ)
@@ -422,6 +483,8 @@ static int setup_unstruct(void)
 			TetMat[e] = (unsigned char)m;
 		}
 	}
+
+	region_tag_warn(elem3d_count(), elem3d_tag);
 
 	// 物理タグ -> 電極 (三角形の節点を Dirichlet にする)
 	// 2 次格子では辺上の中間節点も固定する。1 次では Tri2 に頂点が入っているので

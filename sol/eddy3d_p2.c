@@ -358,6 +358,8 @@ static struct {
 	unsigned char *fix, *cond, *econd, *vert;
 	double *xdr, *xdi, *br, *bi, *ur, *ui, *w1, *w2;
 	double omega;
+	int warm;			// 1 : ur / ui は前の反復の解 (端子電流に合わせて wsr + j wsi 倍) で、次の解の初期値に使える
+	double wsr, wsi;
 	const double *nuq;		// NULL でなければ B-H 曲線の材料の積分点ごとの ν (要素 e の点 q は nuq[e * nq + q])
 	int nax;				// 1 点あたりの ν の数 (1 = 等方性、3 = 軸ごと : nuq[(e * nq + q) * 3 + d])
 	int nq;
@@ -606,8 +608,11 @@ static int p2_solve_port(FILE *fp_log, int jc, FILE *fp_iter, const char *label,
 		P2.br[i] = (P2.fix[i] ? 0 : -P2.w1[i]);
 		P2.bi[i] = (P2.fix[i] ? 0 : -P2.w2[i]);
 	}
-	const int iter = solver_cocg(&P2.Kr, &P2.Ki, 1.0, P2.br, P2.bi, P2.ur, P2.ui, P2.fix,
-		Solver.maxiter, Solver.nout, Solver.converg, fp_iter, label);
+	const int iter = P2.warm
+		? solver_cocg_warm(&P2.Kr, &P2.Ki, P2.br, P2.bi, P2.ur, P2.ui, P2.wsr, P2.wsi, P2.fix, fp_iter, label)
+		: solver_cocg(&P2.Kr, &P2.Ki, 1.0, P2.br, P2.bi, P2.ur, P2.ui, P2.fix,
+			Solver.maxiter, Solver.nout, Solver.converg, fp_iter, label);
+	P2.warm = 0;
 	if (iter < 0) {
 		fprintf(fp_log, "*** the second-order A-phi solve did not converge (%s)\n", label);
 		return 1;
@@ -1081,10 +1086,14 @@ static void p2nl_curl(const p2nl_t *J, int j, int q, double wc[20][3])
 
 
 // x の A から各積分点の B を作り、確定済みの状態から H と行列の傾きを求める (1 次の ed_ja_eval と同じ式)
+// JaReuse = 1 なら同じ x で評価済み (assemble_ja と同じ扱い)
 static void p2nl_eval(p2nl_t *J, const double *x)
 {
-	JaCoarse = 0;
-	JaHfail = 0;
+	if (JaReuse && !JaHstep) return;
+	if (!JaReuse) {
+		JaCoarse = 0;
+		JaHfail = 0;
+	}
 	const int nj = J->nj, nq = J->nq;
 	int j;
 #ifdef _OPENMP
@@ -1234,12 +1243,14 @@ typedef struct {
 	const double *rhs;
 	const unsigned char *fix;
 	double bref;
+	const double *xe;		// 最後に評価した点 (line_search の作業配列、NULL は無し)
 } p2nl_ctx_t;
 
 static double p2nl_ls_resid(void *ctx, const double *x, double *r)
 {
 	p2nl_ctx_t *c = (p2nl_ctx_t *)ctx;
 	p2nl_eval(c->J, x);
+	c->xe = x;
 	return p2nl_resid(c->J, c->Kl, c->rhs, c->fix, x, r, c->bref);
 }
 
@@ -1256,10 +1267,13 @@ static int p2nl_step(p2nl_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs, c
 	long ncoarse = 0;
 	double rh[2] = {0, 0};
 	double *lsw = NULL;		// 直線探索の作業配列 (JaHstep か 2 周期の往復のときだけ確保する)
-	p2nl_ctx_t ctx = {J, Kl, rhs, fix, bref};
+	p2nl_ctx_t ctx = {J, Kl, rhs, fix, bref, NULL};
 	double rnorm = 0, rbest = 0, lrel = NlRelax;
 	for (it = 1; it <= NlMaxiter; it++) {
+		// 直線探索の最後の試行がそのまま次の x なら、積分し直さない
+		JaReuse = ja_same_state(x, &ctx.xe, n);
 		p2nl_eval(J, x);
+		JaReuse = 0;
 		rnorm = p2nl_resid(J, Kl, rhs, fix, x, r, bref);
 		// 1 刻みの ΔB が大きくて J-A の B の等分割が粗すぎた (収束しても H が違う / 往復・停滞して収束しない) なら、
 		// 同じ刻みを H の刻みの積分 (JaHstep) で初めから解き直す
@@ -1521,6 +1535,7 @@ int solve_eddy3d_p2_transient(FILE *fp_log)
 			fprintf(fp_log, "  J-A : %d steps were integrated with bounded H increments (the B change of the step was too large for "
 				"jasub = %d)\n", JaHcount, JaSub);
 		}
+		ja_reuse_log(fp_log);
 	}
 	if (hyst) {
 		p2nl_close(&J);
@@ -1773,6 +1788,9 @@ int eddy3d_p2_heat_solve(FILE *fp_log, const double *sigelem, double cur, double
 		}
 		// 端子電流が cur (実数) になるよう s = cur / I_V 倍する
 		const double sr = cur * ir / den, si = -cur * ii / den;
+		P2.warm = (HNuq == NULL);		// B-H の反復では使わない (cocg の注釈)
+		P2.wsr = sr;
+		P2.wsi = si;
 		for (int i = 0; i < n; i++) {
 			const double xr = P2.ur[i], xi = P2.ui[i];
 			P2.ur[i] = (sr * xr) - (si * xi);

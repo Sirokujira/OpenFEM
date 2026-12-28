@@ -164,6 +164,11 @@ void comline(int argc, char *argv[], int *nthread, int *prompt, char *fn_in)
 			exit(0);
 		}
 		else {
+			// 呼び出し側の配列は BUFSIZ (MSVC は 512)
+			if (strlen(argv[n]) >= BUFSIZ) {
+				printf("*** the input file name is too long (more than %d characters)\n", BUFSIZ - 1);
+				exit(1);
+			}
 			strcpy(fn_in, argv[n]);
 		}
 		n++;

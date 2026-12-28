@@ -290,13 +290,49 @@ void crs_spmv(const crs_t *A, const double *x, double *y, const unsigned char *f
 
 COCG (反復) と直接解法の**両方**がこれを使う。同じ関数を通しておかないと、
 直接解法が最後に計算する残差が「自分の思う行列」に対する残差になってしまい、
-検査として意味を失う。w1..w4 は長さ n の作業配列。
+検査として意味を失う。w1..w4 は長さ n の作業配列 (パターンが違うときだけ使う)。
+
+K と M は同じ CRS パターンなので 1 回の走査で 4 つの和を作る (crs_spmv を 4 回呼ぶと列番号と
+xr / xi を 2 度ずつ読み直す)。和の順序は crs_spmv と同じなので、答えはビット単位で同じ。
+mpisolve のときも行ブロックの分け方は crs_spmv と同じで、揃えるのは yr / yi の 2 本で済む
 */
 void crs_spmv_c(const crs_t *K, const crs_t *M, double omega,
 	const double *xr, const double *xi, double *yr, double *yi,
 	const unsigned char *fix, double *w1, double *w2, double *w3, double *w4)
 {
 	const int n = (int)K->n;
+
+	if ((K->n == M->n) && (K->nnz == M->nnz)) {
+		int r0, r1;
+		mpi_row_range(n, &r0, &r1);
+		int row;
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+		for (row = r0; row < r1; row++) {
+			if ((fix != NULL) && fix[row]) {
+				yr[row] = xr[row];
+				yi[row] = xi[row];
+				continue;
+			}
+			double krr = 0, kri = 0, mrr = 0, mri = 0;
+			const int64_t p0 = K->rowptr[row];
+			const int64_t p1 = K->rowptr[row + 1];
+			for (int64_t p = p0; p < p1; p++) {
+				const int32_t c = K->col[p];
+				const double vr = xr[c], vi = xi[c];
+				krr += K->val[p] * vr;
+				kri += K->val[p] * vi;
+				mrr += M->val[p] * vr;
+				mri += M->val[p] * vi;
+			}
+			yr[row] = krr - (omega * mri);
+			yi[row] = kri + (omega * mrr);
+		}
+		mpi_allgather_rows(yr, n);
+		mpi_allgather_rows(yi, n);
+		return;
+	}
 
 	crs_spmv(K, xr, w1, fix);		// 固定行は w1 = xr
 	crs_spmv(K, xi, w2, fix);

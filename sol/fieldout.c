@@ -54,27 +54,50 @@ static void name_copy(char *dst, const char *src)
 }
 
 
+// 一覧の末尾に n 個の値 u を写して足す (本数はポート数 x 解析で決まるので、固定長にせず伸ばす。以前は 16 本を
+// 越えた分が黙って捨てられ、6 ポートの C L R で後ろのポートの場がファイルに無かった)
+static void field_push(int *num, int *cap, double ***list, char (**names)[64],
+	const char *name, const double *u, int64_t n)
+{
+	if (*num == *cap) {
+		const int c = ((*cap > 0) ? (2 * (*cap)) : 16);
+		double **l = (double **)realloc(*list, (size_t)c * sizeof(double *));
+		if (l != NULL) *list = l;
+		char (*s)[64] = (char (*)[64])realloc(*names, (size_t)c * sizeof(*s));
+		if (s != NULL) *names = s;
+		if ((l == NULL) || (s == NULL)) {
+			printf("*** field output : not enough memory, %s is not written\n", name);
+			return;
+		}
+		*cap = c;
+	}
+	double *d = (double *)malloc((size_t)n * sizeof(double));
+	if (d == NULL) {
+		printf("*** field output : not enough memory, %s is not written\n", name);
+		return;
+	}
+	memcpy(d, u, (size_t)n * sizeof(double));
+	(*list)[*num] = d;
+	name_copy((*names)[*num], name);
+	(*num)++;
+}
+
+static int CapN = 0, CapC = 0;
+
+
 void field_add_node(const char *name, const double *u)
 {
-	if (!FieldOut || (NFieldN >= MAXFIELD)) return;
+	if (!FieldOut) return;
 
-	const int64_t n = num_node();
-	FieldN[NFieldN] = (double *)malloc((size_t)n * sizeof(double));
-	memcpy(FieldN[NFieldN], u, (size_t)n * sizeof(double));
-	name_copy(FieldNName[NFieldN], name);
-	NFieldN++;
+	field_push(&NFieldN, &CapN, &FieldN, &FieldNName, name, u, num_node());
 }
 
 
 void field_add_cellvec(const char *name, const double *v)
 {
-	if (!FieldOut || (NFieldC >= MAXFIELD)) return;
+	if (!FieldOut) return;
 
-	const int64_t nc = num_cell();
-	FieldC[NFieldC] = (double *)malloc((size_t)nc * 3 * sizeof(double));
-	memcpy(FieldC[NFieldC], v, (size_t)nc * 3 * sizeof(double));
-	name_copy(FieldCName[NFieldC], name);
-	NFieldC++;
+	field_push(&NFieldC, &CapC, &FieldC, &FieldCName, name, v, 3 * num_cell());
 }
 
 

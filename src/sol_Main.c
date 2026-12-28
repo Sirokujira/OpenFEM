@@ -85,7 +85,12 @@ int main(int argc, char *argv[])
 	}
 
 	// セットアップ
+	NInputWarn = 0;		// ここまでの分は写した (溜める表が埋まっていても setup() の警告が入るように空ける)
 	ierr = setup();
+	// setup() が出した警告 (格子の物理タグ) もログに残す
+	for (int w = 0; w < NInputWarn; w++) {
+		fprintf(fp_log, "*** warning : %s\n", InputWarn[w]);
+	}
 	if (ierr) {
 		fprintf(fp_log, "*** setup error\n");
 		fclose(fp_log);
