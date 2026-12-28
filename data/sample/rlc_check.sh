@@ -3866,7 +3866,7 @@ awk '/^mesh/{print "mesh = bar_tet.msh"; next} /^heatsink = 1/{next}
 th_run tt_bar.ofe
 rb=$(th_r); tb=$(th_t)
 th_nface "tet : bar without air" 2496
-awk '/^region/{print; print "region = 2 1"; next} /^mesh/{print "mesh = bar_air.msh"; next} {print}' \
+awk '/^region/{print; print "region = 2 0"; next} /^mesh/{print "mesh = bar_air.msh"; next} {print}' \
 	"$WORK/tt_bar.ofe" > "$WORK/tt_air.ofe"
 th_run tt_air.ofe
 compare "tet : bar + air (k = 0) == bar alone : R [ohm]" "$(th_r)" "$rb" 1e-9
@@ -4899,6 +4899,14 @@ mesh_reject "prism quadrilaterals covered by tetrahedron triangles (order 2)" mx
 # Σ Q_e = ½ Re(V I*) は連成系の行から厳密に出る (eddy3d.c の注釈) ので、
 # エネルギーの恒等式がそのまま損失の積分の検査になる。電流は波高値。
 echo "[thermal_ac] AC heating : eddy-current losses (A-phi) in the electro-thermal coupling"
+# 熱の反復の 2 回目以降の A-φ は前の解から始める (solver_cocg_from)。働いていなくても・初期値の尺度を誤っても
+# 答えは同じで遅くなるだけなので、COCG の平均の反復回数が最初の 1 回の 0.7 倍以下であることを見る
+# (実測 0.44〜0.57。0 から始めると 1.0)
+th_warm() {	# th_warm <ラベル>
+	res=$(awk '/^  COCG : / { a = $5; b = $10; n++ } END { r = (a > 0) ? b / a : 9; printf "%s (first %d, average %.1f)", ((n == 1) && (r <= 0.7)) ? "OK" : "NG", a, b }' "$WORK/ofe.log")
+	echo "  $1 : COCG starts from the previous solution (average / first <= 0.7) : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
 cp "$SRC/thermal_ac.ofe" "$SRC/bar_tet.msh" "$WORK/"
 # (1) 100 Hz (表皮深さ 50mm ≫ 断面) : ω -> 0 で A-φ は DC の導電解析に帰着するので、
 #     DC の熱連成 (thermal_tet.ofe、I = 7.5 A) と波高値 7.5√2 A の交流が一致する。
@@ -4944,7 +4952,19 @@ compare "AC, alpha = 0 : R == the uncoupled A [ohm]" "$ra0" "$(echo "$zline" | a
 compare "AC, alpha = 0 : X == the uncoupled A [ohm]" "$xa0" "$(echo "$zline" | awk '{ print $4 }' | tr -d '+')" 1e-6
 # (3) α > 0 (thermal_ac.ofe) : 恒等式と収束。断熱の棒の過渡 (CN) で発熱 = 蓄熱
 th_run thermal_ac.ofe
+th_warm "thermal_ac (order 1)"
 th_energy "thermal_ac (alpha = 3.9e-3, 300 A peak)"
+# 前の解から始めると打ち切りの誤差が履歴に依って揺れるので、内側の許容を熱の許容より 1 桁小さくしないと
+# dR/R が止まり「熱暴走」と誤って止まる (10 MHz・940 A で 26 回 -> 200 回でも終わらない、実測)。
+# th_warm の平均の回数はそのとき逆に良く見えるので、外側の反復回数を見る
+awk '/^frequency/{print "frequency = 1e7"; next} /^thermal/{print "thermal = 940"; next} {print}' \
+	"$SRC/thermal_ac.ofe" > "$WORK/tac_hot.ofe"
+th_run tac_hot.ofe
+if awk '/converged in/ { for (i = 1; i < NF; i++) if ($i == "in") n = $(i + 1) } END { exit !((n > 0) && (n <= 35)) }' "$WORK/ofe.log"; then
+	echo "  thermal_ac (10 MHz, 940 A) : $(grep -o 'converged in [0-9]*' "$WORK/ofe.log" | head -1) iterations (<= 35) : OK"
+else
+	echo "  thermal_ac (10 MHz, 940 A) : the thermal loop stalls : NG" >&2; status=1
+fi
 compare "thermal_ac : R rises above the alpha = 0 value by the heating [ohm]" \
 	"$(awk -v a="$(th_r)" -v b="$ra0" 'BEGIN { printf "%.12e", ((a > b) ? 1 : 0) }')" 1 0
 awk '/^heatsink/{next} /^thermal/{print; print "heatcap = 2 3.45e6"; print "transient = 0.01 20 0.5"; next} {print}' \
@@ -5050,6 +5070,7 @@ tacd_run() {	# tacd_run <入力> <0 | 1 (gauge = 1 + direct = 1)>
 for m in bar_tet2c bar_ho3c bar_hex3 bar_prismy3 bar_mix_hp3; do
 	grep -v '^#' "$SRC/thermal_ac.ofe" | sed "s/^mesh = .*/mesh = $m.msh/" > "$WORK/tacd_in.ofe"
 	tacd_run tacd_in.ofe 0
+	th_warm "AC heating, $m"
 	r0=$(th_r); t0=$(th_t)
 	tacd_run tacd_in.ofe 1
 	compare "AC heating, $m : gauge = 1 + direct = 1 == iterative : R [ohm]" "$(th_r)" "$r0" 1e-8
@@ -8811,6 +8832,733 @@ case "$h5msg" in
 	fi
 	;;
 esac
+
+echo "[input checks] inputs that used to be ignored or misread in silence"
+# 黙って読み飛ばされる・読み違える入力を、入力エラー (理由まで assert) か警告 (標準出力と ofe.log の両方) にしたもの。
+# どれも「隣の正しい入力」が受理され、警告が 1 件も出ないことを対で見る
+g1_add() {	# g1_add <元の .ofe> <出力> <足す行 ("|" 区切り)> : end の手前に足す
+	awk -v l="$3" '/^end/ { n = split(l, a, "|"); for (i = 1; i <= n; i++) print a[i] } { print }' "$1" > "$WORK/$2"
+}
+g1_run() {	# g1_run <.ofe> : 標準出力は g1.out、終了コードは g1_rc
+	rm -f "$WORK/ofe.log" "$WORK/ofe.out" "$WORK/ofe_sweep.csv" "$WORK/rlc.csv"
+	g1_rc=0
+	(cd "$WORK" && "$OFE" -n 1 "$1" > g1.out 2>&1) || g1_rc=$?
+}
+g1_reject() {	# g1_reject <ラベル> <.ofe> <メッセージの一部>
+	g1_run "$2"
+	if [ "$g1_rc" -eq 1 ] && grep -q -e "\*\*\* .*$3" "$WORK/g1.out"; then echo "  $1 : rejected -> OK"
+	else echo "  $1 : exit $g1_rc, no input error \"$3\" -> NG"; status=1; fi
+}
+g1_warn() {	# g1_warn <ラベル> <.ofe> <メッセージの一部> : 走って、標準出力とログの両方に警告
+	g1_run "$2"
+	if [ "$g1_rc" -eq 0 ] && grep -q -e "warning : .*$3" "$WORK/g1.out" && grep -q -e "warning : .*$3" "$WORK/ofe.log"; then
+		echo "  $1 : warned -> OK"
+	else echo "  $1 : exit $g1_rc, no warning \"$3\" (stdout and ofe.log) -> NG"; status=1; fi
+}
+g1_quiet() {	# g1_quiet <ラベル> <.ofe> : 走って、警告が 1 件も無い
+	g1_run "$2"
+	if [ "$g1_rc" -eq 0 ] && ! grep -q "warning :" "$WORK/g1.out" && ! grep -q "warning :" "$WORK/ofe.log"; then
+		echo "  $1 : accepted, silent -> OK"
+	else echo "  $1 : exit $g1_rc or a spurious warning -> NG"; status=1; fi
+}
+cp "$SRC/coax_tet.msh" "$SRC/box_tet.msh" "$SRC/plate2d.msh" "$SRC/bar_tet.msh" "$WORK/"
+cp "$SRC/nodal_test_p1.ofe" "$SRC/plate2d_dc.ofe" "$SRC/bertotti_core.ofe" "$WORK/"
+# 小さい平行平板 (C、εr = 4)
+sed -e 's/^xmesh = .*/xmesh = 0 2 1e-3/' -e 's/^ymesh = .*/ymesh = 0 2 1e-3/' -e 's/^zmesh = .*/zmesh = 0 4 0.2e-3/' \
+	"$SRC/parallel_plate.ofe" > "$WORK/g1_pp.ofe"
+g1_quiet "small parallel plate" g1_pp.ofe
+
+# ---- 書式 ----
+sed 's/^analysis = .*/analysis=C R/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_warn "line without spaces around =" g1_a.ofe "line ignored .* : analysis=C R"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "voltage 5"
+g1_warn "line without =" g1_a.ofe "line ignored .* : voltage 5"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "anisoesp = 2 1 1 9"
+g1_warn "unknown key" g1_a.ofe "unknown key ignored : anisoesp"
+sed 's/^title = .*/title =/' "$WORK/g1_pp.ofe" | awk '{ print } /^end/ { print "text after the end line" }' > "$WORK/g1_a.ofe"
+g1_quiet "empty title, text after end" g1_a.ofe
+g1_quiet "nodal_test_p1 (its anisoeps is a known key)" nodal_test_p1.ofe
+g1_n=$(cat "$SRC"/*.ofe | grep -c '^anisoepsr' || true)
+if [ "$g1_n" -eq 0 ]; then echo "  no sample uses the unknown key anisoepsr -> OK"
+else echo "  $g1_n samples use the unknown key anisoepsr -> NG"; status=1; fi
+
+# 警告の表 (64 件) が溢れても落ちず、後から出る setup() の警告もログに残る
+sed 's/^region = 1 2/region = 3 2/' "$SRC/coax_tet.ofe" | sed 's/^analysis = .*/analysis = C/' \
+	| awk '/^end/ { for (i = 0; i < 70; i++) print "g1_key" i " = 1" } { print }' > "$WORK/g1_a.ofe"
+g1_warn "70 unknown keys" g1_a.ofe "unknown key ignored : g1_key62"
+if grep -q "too many warnings" "$WORK/ofe.log" && grep -q "no element of the mesh has the physical tag 3" "$WORK/ofe.log"; then
+	echo "  70 unknown keys : the setup warning is still in ofe.log -> OK"
+else echo "  70 unknown keys : the setup warning is lost -> NG"; status=1; fi
+
+# ---- 数値 ----
+sed -e 's/^material = .*/material = 1.0 0/' -e 's/^analysis = .*/analysis = R/' "$WORK/g1_pp.ofe" > "$WORK/g1_r.ofe"
+g1_add "$WORK/g1_r.ofe" g1_a.ofe "tand = 2 0.02|frequency = 1GHz"
+g1_reject "frequency = 1GHz" g1_a.ofe 'invalid number "1GHz" in the line : frequency = 1GHz'
+# 0 と読んでも解ける欄 : メッセージだけでなく、止まることを見る
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "temperature = 20C"
+g1_reject "temperature = 20C" g1_a.ofe 'invalid number "20C"'
+g1_add "$WORK/g1_r.ofe" g1_a.ofe "tand = 2 0.02|frequency = +1.0E9"
+g1_quiet "frequency = +1.0E9" g1_a.ofe
+sed 's/^material = .*/material = nan 0/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "material = nan 0" g1_a.ofe 'invalid number "nan"'
+sed 's/^solver = .*/solver = 1e4 500.0 1e-10/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_quiet "solver = 1e4 500.0 1e-10 (integral values)" g1_a.ofe
+sed 's/^solver = .*/solver = 20000.5 500 1e-10/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "solver = 20000.5 (not an integer)" g1_a.ofe 'invalid integer "20000.5"'
+sed 's/^solver = .*/solver = 1e10 500 1e-10/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "solver = 1e10 (out of the int range)" g1_a.ofe 'invalid integer "1e10"'
+
+# ---- 長い行・長い名前 ----
+g1_long=$(awk 'BEGIN { for (i = 0; i < 9000; i++) printf "a" }')
+sed "s/^title = .*/title = $g1_long/" "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_warn "title of 9000 characters" g1_a.ofe "title is too long"
+# 3 バイトの文字だけの表題 (先頭 2 バイト + 3 x 3000) : 8191 バイトに収まる文字の切れ目は 2 + 3 x 2729 = 8189
+g1_jp=$(awk 'BEGIN { printf "aa"; for (i = 0; i < 3000; i++) printf "あ" }')
+sed '/^title/d' "$WORK/g1_pp.ofe" | awk -v t="$g1_jp" '{ print } NR == 1 { print "title = " t }' > "$WORK/g1_a.ofe"
+g1_warn "title is not cut inside a UTF-8 character" g1_a.ofe "title is too long and was cut to 8189 bytes"
+sed "s/^mesh = .*/mesh = $g1_long.msh/" "$SRC/nodal_test_p1.ofe" > "$WORK/g1_a.ofe"
+g1_reject "mesh file name of 9000 characters" g1_a.ofe "file name is too long"
+{ echo "$g1_long$g1_long 1 0"; cat "$WORK/g1_pp.ofe"; } > "$WORK/g1_a.ofe"
+g1_reject "first word of 18000 characters" g1_a.ofe "not OpenFEM data"
+# 600 点の折れ線 f = 100 t : 最後の刻みの電流は 60 ms で 6 A (以前は 499 点で黙って切れて 4.98 A)
+sed -e 's/^xmesh = .*/xmesh = 0 1 1e-3/' -e 's/^ymesh = .*/ymesh = 0 2 0.05e-3 2 0.25e-3 2 0.30e-3/' "$SRC/plate_line_dc.ofe" > "$WORK/g1_dc.ofe"
+g1_add "$WORK/g1_dc.ofe" g1_a.ofe "transient = 0.06 6|$(awk 'BEGIN { printf "waveform ="; for (i = 0; i <= 600; i++) printf " %.4f %.2f", i * 1e-4, i * 0.01 }')"
+g1_quiet "waveform with 601 points" g1_a.ofe
+compare "waveform with 601 points : I at the last step [A]" "$(tail -n 1 "$WORK/ofe_transient.csv" | cut -d, -f2)" 6.0 1e-9
+
+# ---- 形状・材料 ----
+sed 's/^geometry = 2 1/geometry = 2 31/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "geometry with shape 31" g1_a.ofe "geometry #1 : unsupported shape number 31"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "conductor = -1 5 0 1e-3 0 1e-3 0 0"
+g1_reject "conductor with shape 5" g1_a.ofe "conductor #3 : unsupported shape number 5"
+for g1_s in 2 11 12 13; do
+	g1_add "$WORK/g1_pp.ofe" g1_a.ofe "geometry = 2 $g1_s 0 1e-3 0 1e-3 0 0.2e-3|conductor = -1 $g1_s 0.4e-3 0.6e-3 0.4e-3 0.6e-3 0.05e-3 0.15e-3"
+	g1_quiet "shape $g1_s" g1_a.ofe
+done
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "geometry = 1 1 0 1e-3 0 1e-3 0 0.1e-3"
+g1_reject "geometry with material 1 (PEC)" g1_a.ofe "material 1 (PEC) is reserved"
+sed 's/^region = .*/region = 1 1/' "$SRC/nodal_test_p1.ofe" > "$WORK/g1_a.ofe"
+g1_reject "region with material 1 (PEC)" g1_a.ofe "material 1 (PEC) is reserved"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "geometry = 0 1 0 1e-3 0 1e-3 0 0.1e-3"
+g1_quiet "geometry with material 0 (vacuum)" g1_a.ofe
+# 固有値 5, -1, -1 / 非対角が zx だけ (行列式だけで落ちる) / 正定値のテンソル
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "anisoeps = 2 1 1 1 2 2 2"
+g1_reject "indefinite anisoeps (eigenvalues 5 -1 -1)" g1_a.ofe "not positive definite"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "anisoeps = 2 4 4 4 0 0 9"
+g1_reject "indefinite anisoeps (zx only)" g1_a.ofe "not positive definite"
+g1_add "$WORK/g1_dc.ofe" g1_a.ofe "material = 1.0 0|anisomur = 2 4 4 4 9 0 0"
+g1_reject "indefinite anisomur (xy only)" g1_a.ofe "anisomur : the tensor of material 2 is not positive definite"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "anisoeps = 2 4 4 4 1 -1 3|tand = 2 0"
+g1_quiet "positive definite anisoeps" g1_a.ofe
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "debye = 2 2 8 1e-9|anisoeps = 2 4 4 4|frequency = 1e8"
+g1_reject "anisoeps and debye on one material" g1_a.ofe "cannot have both anisoeps and a dispersion"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "debye = 2 2 8 1e-9|material = 2.0 0|anisoeps = 3 4 4 4|frequency = 1e8"
+g1_quiet "anisoeps and debye on different materials" g1_a.ofe
+
+# ---- 非構造格子で抜けていた検査 ----
+grep -v '^tline' "$SRC/coax_tet.ofe" | sed 's/^analysis = .*/analysis = L/' > "$WORK/g1_a.ofe"
+g1_reject "analysis L on a mesh without tline" g1_a.ofe "analysis L requires the tline key"
+sed 's/^mesh = .*/mesh = bar_tet_c.msh/; s/^analysis = .*/analysis = A R/; s/^frequency = .*/frequency = 1e3/' "$SRC/bar_eddy.ofe" > "$WORK/g1_ar.ofe"
+cp "$SRC/bar_tet_c.msh" "$WORK/"
+g1_quiet "analysis A R without tline" g1_ar.ofe
+g1_add "$WORK/g1_ar.ofe" g1_a.ofe "tline = X"
+g1_warn "analysis A R with tline (R would be in parallel with R(f))" g1_a.ofe "tline with analysis A and R"
+sed 's/^analysis = .*/analysis = C/' "$SRC/coax_tet.ofe" > "$WORK/g1_cx.ofe"
+g1_quiet "coax_tet, analysis C" g1_cx.ofe
+sed 's/^region = 1 2/region = 3 2/' "$WORK/g1_cx.ofe" > "$WORK/g1_a.ofe"
+g1_warn "region tag that is not in the mesh" g1_a.ofe "no element of the mesh has the physical tag 3"
+g1_warn "volume tag without a region line" g1_a.ofe "elements with the physical tag 1 have no region line"
+sed 's/^region = 1 2/region = 1 0/' "$WORK/g1_cx.ofe" > "$WORK/g1_a.ofe"
+g1_quiet "vacuum stated with region = 1 0" g1_a.ofe
+grep -v '^region' "$SRC/plate2d_dc.ofe" > "$WORK/g1_a.ofe"
+g1_warn "2-D mesh, tag without a region line" g1_a.ofe "elements with the physical tag 1 have no region line"
+if grep -q "physical tag 1[01]" "$WORK/g1.out"; then echo "  2-D mesh : warned about the electrodes -> NG"; status=1; fi
+g1_quiet "plate2d_dc (the electrodes have no region line)" plate2d_dc.ofe
+for g1_k in "bh = 2 100 0.5:the bh key needs" "ja = 2 1.6e6 1100 1.6e-3 400 0.2:the ja key needs" "currentsweep = 1 2:currentsweep" \
+	"bertotti = 2 200 2 1.5:bertotti (iron loss) requires analysis M"; do
+	g1_add "$WORK/g1_cx.ofe" g1_a.ofe "${g1_k%%:*}"
+	g1_reject "analysis C on a mesh + ${g1_k%% *}" g1_a.ofe "${g1_k#*:}"
+done
+g1_add "$SRC/bar_eddy.ofe" g1_a.ofe "currentsweep = 1 2 3"
+g1_reject "analysis A + currentsweep" g1_a.ofe "currentsweep"
+g1_add "$SRC/bar_eddy.ofe" g1_a.ofe "bertotti = 2 200 2 1.5"
+g1_reject "analysis A + bertotti" g1_a.ofe "bertotti (iron loss) requires analysis M"
+sed 's/^analysis = .*/analysis = F/' "$SRC/plate2d_dc.ofe" > "$WORK/g1_f.ofe"
+g1_add "$WORK/g1_f.ofe" g1_a.ofe "frequency = 1e3|bertotti = 2 200 2 1.5"
+g1_reject "analysis F on triangles + bertotti" g1_a.ofe "bertotti (iron loss) requires analysis M"
+g1_add "$SRC/bar_eddy.ofe" g1_a.ofe "bh = 2 100 0.5|ja = 2 1.6e6 1100 1.6e-3 400 0.2|transient = 1e-4 1"
+g1_reject "analysis A, bh and ja on one material" g1_a.ofe "cannot have both bh and ja"
+g1_add "$SRC/edge_test.ofe" g1_a.ofe "bh = 2 100 0.5"
+g1_reject "analysis E + bh" g1_a.ofe "supports linear materials only"
+g1_add "$SRC/plate2d_dc.ofe" g1_a.ofe "bertotti = 2 200 2 1.5"
+g1_reject "bertotti on triangles without frequency" g1_a.ofe "bertotti (iron loss) requires the frequency key"
+g1_add "$SRC/plate2d_dc.ofe" g1_a.ofe "bertotti = 2 200 2 1.5|frequency = 50"
+g1_quiet "bertotti on triangles with frequency" g1_a.ofe
+
+# ---- 読まれないキー ----
+g1_add "$WORK/g1_cx.ofe" g1_a.ofe "awall = 77|geometry = 2 1 0 1 0 1 0 1|japrobe = 0 0 0"
+g1_warn "geometry with mesh" g1_a.ofe "not read with the mesh key"
+g1_warn "awall with analysis C" g1_a.ofe "only read by analysis A"
+g1_warn "japrobe with analysis C on a mesh" g1_a.ofe "japrobe has no effect"
+for g1_k in "xmesh = 0 1 1" "conductor = 0 1 0 1 0 1 0 1"; do
+	g1_add "$WORK/g1_cx.ofe" g1_a.ofe "$g1_k"
+	g1_warn "${g1_k%% *} with mesh" g1_a.ofe "not read with the mesh key"
+done
+g1_add "$WORK/g1_cx.ofe" g1_a.ofe "javector = 1|currentsweep2 = 1 2"
+g1_reject "analysis C on a mesh + currentsweep2" g1_a.ofe "currentsweep2"
+g1_add "$WORK/g1_cx.ofe" g1_a.ofe "javector = 1"
+g1_warn "javector with analysis C on a mesh" g1_a.ofe "javector has no effect"
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "region = 1 2|gauge = 1|tand = 2 0.02|frequency = 1e6"
+g1_warn "region without mesh" g1_a.ofe "no effect without the mesh key"
+g1_warn "gauge with analysis C" g1_a.ofe "only read by analysis A"
+g1_add "$WORK/g1_pp.ofe" g1_b.ofe "electrode = 10 0"
+g1_warn "electrode without mesh" g1_b.ofe "no effect without the mesh key"
+g1_warn "tand with analysis C alone" g1_a.ofe "tand (material 2) is not read"
+g1_add "$WORK/g1_r.ofe" g1_a.ofe "conductorsigma = 1 5.8e7|tand = 2 0.02|frequency = 1e6"
+g1_warn "conductorsigma without tline" g1_a.ofe "conductorsigma (conductor 1) is not read"
+g1_add "$WORK/g1_cx.ofe" g1_a.ofe "conductorsigma = 1 5.8e7|conductortempco = 1 0.004|temperature = 120"
+g1_warn "conductorsigma on a 3-D mesh with tline" g1_a.ofe "conductorsigma (conductor 1) is not read"
+g1_warn "conductortempco on a 3-D mesh with conductorsigma" g1_a.ofe "conductortempco .* scales"
+g1_add "$WORK/g1_dc.ofe" g1_a.ofe "conductortempco = 1 0.004|temperature = 120"
+g1_quiet "conductorsigma / conductortempco with tline (Rs)" g1_a.ofe
+sed 's/^ymesh = .*/ymesh = 0 2 0.05e-3 2 0.25e-3 2 0.30e-3/' "$SRC/plate_line_bh_ac.ofe" > "$WORK/g1_bac.ofe"
+g1_add "$WORK/g1_bac.ofe" g1_a.ofe "bhtempco = 2 -0.002|temperature = 120"
+g1_quiet "bhtempco with analysis F" g1_a.ofe
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "bhtempco = 2 -0.002|temperature = 120"
+g1_warn "bhtempco with analysis C" g1_a.ofe "only analysis M / F / A read"
+sed 's/^solver = .*/solver = 1000 100 1e-5/' "$SRC/bar_eddy.ofe" > "$WORK/g1_be3.ofe"
+g1_add "$WORK/g1_be3.ofe" g1_a.ofe "bh = 2 1e3 1.25e-3|bh = 2 1e6 1.25|nlsolver = 20 1e-3 1|bhtempco = 2 -0.002|temperature = 120"
+g1_quiet "bhtempco / awall with analysis A" g1_a.ofe
+
+# ---- 掃引 ----
+g1_add "$WORK/g1_dc.ofe" g1_a.ofe "transient = 0.01 2|frequencysweep = 10 20"
+g1_reject "analysis M, transient + frequencysweep" g1_a.ofe "transient with analysis M cannot be combined with frequencysweep"
+sed 's/^frequency = .*/frequencysweep = 50 100/' "$SRC/bertotti_core.ofe" > "$WORK/g1_be.ofe"
+g1_quiet "frequencysweep with bertotti" g1_be.ofe
+cp "$WORK/ofe_sweep.csv" "$WORK/g1_be.csv"
+g1_h=$(head -n 1 "$WORK/g1_be.csv" | tr -d '\r')
+if [ "$g1_h" = "frequency [Hz],Pfe(1)" ]; then echo "  ofe_sweep.csv has a Pfe column -> OK"
+else echo "  ofe_sweep.csv header \"$g1_h\" has no Pfe column -> NG"; status=1; fi
+for g1_f in 50 100; do
+	sed "s/^frequency = .*/frequency = $g1_f/" "$SRC/bertotti_core.ofe" > "$WORK/g1_a.ofe"
+	g1_run g1_a.ofe
+	(cd "$WORK" && "$OFE_POST" > /dev/null) || status=1
+	compare "Pfe in the sweep == a separate run at $g1_f Hz [W/m]" \
+		"$(awk -F, -v f="$g1_f" '(NR > 1) && ($1 + 0 == f) { sub(/\r$/, ""); print $2 }' "$WORK/g1_be.csv")" "$(value_of Pfe)" 1e-8
+done
+sed 's/^frequencysweep = .*/frequencysweep = 1e9 2e9/' "$SRC/sweep_plate.ofe" > "$WORK/g1_a.ofe"
+g1_quiet "frequencysweep of a dispersive material" g1_a.ofe
+if grep -q "Pfe" "$WORK/ofe_sweep.csv"; then echo "  a sweep without bertotti has a Pfe column -> NG"; status=1; fi
+sed 's/^bertotti/#bertotti/' "$WORK/g1_be.ofe" > "$WORK/g1_a.ofe"
+g1_warn "frequencysweep with nothing that depends on it" g1_a.ofe "frequencysweep has no effect"
+# HDF5 / MPI のビルドなら /sweep/Pfe と分散した掃引も (無効なビルドでは飛ばす)
+if command -v h5dump > /dev/null 2>&1; then
+	g1_add "$WORK/g1_be.ofe" g1_a.ofe "hdf5 = 1"
+	g1_run g1_a.ofe
+	if ! grep -q "needs a build with HDF5" "$WORK/g1.out"; then
+		g1_n=$(h5dump -d /sweep/Pfe -m "%.8e" -y -w 1 -A 0 "$WORK/ofe_series.h5" 2>/dev/null | sed -n '/DATA {/,/}/p' \
+			| tr -d ' ,' | grep -E '^[0-9]' | tr '\n' ' ' || true)
+		g1_h=$(awk -F, 'NR > 1 { printf "%s ", $2 }' "$WORK/g1_be.csv")
+		if [ -n "$g1_h" ] && [ "$g1_n" = "$g1_h" ]; then echo "  /sweep/Pfe == ofe_sweep.csv -> OK"
+		else echo "  /sweep/Pfe \"$g1_n\" != ofe_sweep.csv \"$g1_h\" -> NG"; status=1; fi
+	fi
+fi
+if command -v mpirun > /dev/null 2>&1; then
+	# [mpi] 節と同じ設定 (root での起動とスロット数)
+	export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+	export OMPI_MCA_rmaps_base_oversubscribe=1
+	export PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe
+	rm -f "$WORK/ofe_sweep.csv"
+	g1_n=$( (cd "$WORK" && mpirun -np 2 "$OFE" -n 1 g1_be.ofe 2>&1) || true)
+	case "$g1_n" in
+	*"built without MPI"*) ;;
+	*)
+		if cmp -s "$WORK/g1_be.csv" "$WORK/ofe_sweep.csv"; then echo "  np = 2 : the Pfe column is byte-identical -> OK"
+		else echo "  np = 2 : ofe_sweep.csv differs from the serial run -> NG"; status=1; fi
+		;;
+	esac
+fi
+
+# ofe.out の表題は 255 バイト。文字の途中で切ると rlc.csv が UTF-8 として読めなくなる ("a" + 3 バイトの文字 100 個 -> 253 バイト)
+awk 'BEGIN { for (i = 0; i < 100; i++) s = s "\343\201\202"; print "OpenFEM 1 0"; print "title = a" s }
+	/^(OpenFEM|title)/ { next } { print }' "$SRC/resistor_bar.ofe" > "$WORK/g1_t255.ofe"
+if (cd "$WORK" && "$OFE" -n 1 g1_t255.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1); then :; fi
+g1_n=$(head -1 "$WORK/rlc.csv" | LC_ALL=C tr -cd '\343' | wc -c | tr -d ' ')
+g1_m=$(head -1 "$WORK/rlc.csv" | LC_ALL=C tr -cd '\343\201\202' | wc -c | tr -d ' ')
+if [ "$g1_n" = 84 ] && [ "$g1_m" = 252 ]; then g1_r=OK; else g1_r=NG; status=1; fi
+echo "  a long title is cut between characters in rlc.csv : $g1_n characters, $g1_m bytes (expected 84, 252) -> $g1_r"
+
+echo "[malformed meshes] inverted elements, unsupported types, short lines and bad counts stop with a reason"
+# 組み立ては裏返った要素を、読み手は読めない行・型を飛ばすので、弾かないと穴のあいた格子の誤答が
+# 「normal end」で出る。弾かれ方は**終了コード 1 と理由** (シグナルで落ちるのは NG) まで見る
+g2_run() {	# g2_run <ofe> : 出力は $WORK/g2_out.txt、終了コードは g2_rc
+	g2_rc=0
+	(cd "$WORK" && "$OFE" -n 1 "$1" > g2_out.txt 2>&1) || g2_rc=$?
+}
+g2_reject() {	# g2_reject <ラベル> <格子> <理由> [元の ofe]
+	sed "s/^mesh = .*/mesh = $2/" "$SRC/${4:-box_tet}.ofe" > "$WORK/g2.ofe"
+	g2_run g2.ofe
+	if [ "$g2_rc" -eq 1 ] && grep -q "$3" "$WORK/g2_out.txt"; then
+		echo "  $1 : rejected -> OK"
+	else
+		echo "  $1 : exit code $g2_rc, reason not found ($3) -> NG" >&2; status=1
+	fi
+}
+g2_accept() {	# g2_accept <ラベル> <格子> [元の ofe] : 警告なしで解けて C が閉形式と一致すること
+	sed "s/^mesh = .*/mesh = $2/" "$SRC/${3:-box_tet}.ofe" > "$WORK/g2.ofe"
+	rm -f "$WORK/rlc.csv" "$WORK/ofe.out"
+	g2_run g2.ofe
+	if [ "$g2_rc" -ne 0 ] || grep -q -e '\*\*\*' "$WORK/g2_out.txt" "$WORK/ofe.log"; then
+		echo "  $1 : exit code $g2_rc or a warning -> NG" >&2; status=1
+	fi
+	(cd "$WORK" && "$OFE_POST" > /dev/null 2>&1) || true
+	compare "$1 : C [F]" "$(value_of C)" 1.770838e-13 1e-6
+}
+g2_move() {	# g2_move <元の格子> <節点> <x> <y> <z> <出力> : 節点を 1 個動かす
+	awk -v n="$2" -v x="$3" -v y="$4" -v z="$5" '/^\$Nodes/ { f = 1 } /^\$EndNodes/ { f = 0 }
+		f && (NF == 4) && ($1 == n) { print n, x, y, z; next } { print }' "$SRC/$1" > "$WORK/$6"
+}
+
+# (a) 裏返った要素。場は 1 次元なので、動かし方が小さければ C は厳密なまま
+g2_move box_hex.msh 83 0.05e-3 0.05e-3 0.01333e-3 g2_hf.msh
+g2_reject "8-node hexahedra, folded" g2_hf.msh "hexahedron .* is degenerate or inverted" box_hex
+g2_move box_hex.msh 83 0.24e-3 0.26e-3 0.06e-3 g2_hm.msh
+g2_accept "8-node hexahedra, mildly distorted" g2_hm.msh box_hex
+g2_move box_hex2.msh 341 0.15e-3 0.15e-3 3.3333333333333333e-05 g2_h2f.msh
+g2_reject "27-node hexahedra, folded" g2_h2f.msh "hexahedron .* is degenerate or inverted" box_hex2
+g2_move box_hex2.msh 341 0.24e-3 0.26e-3 3.3333333333333333e-05 g2_h2m.msh
+g2_accept "27-node hexahedra, mildly curved" g2_h2m.msh box_hex2
+g2_move box_prism.msh 57 0.05e-3 0.05e-3 0.01333e-3 g2_pf.msh
+g2_reject "6-node prisms, folded" g2_pf.msh "prism .* is degenerate or inverted" box_prism
+# 要素の内側の節点 (内部にある最初の節点) を x, y とも 0.45 mm 動かす。高次の角柱・六面体とピラミッド
+g2_inner() {	# g2_inner <元の格子> <出力>
+	awk '/^\$Nodes/ { f = 1 } /^\$EndNodes/ { f = 0 }
+		f && (NF == 4) && !d && ($2 > 1e-5) && ($2 < 0.99e-3) && ($3 > 1e-5) && ($3 < 0.99e-3) && ($4 > 1e-6) && ($4 < 0.199e-3) {
+			print $1, $2 + (($2 < 0.5e-3) ? 0.45e-3 : -0.45e-3), $3 + (($3 < 0.5e-3) ? 0.45e-3 : -0.45e-3), $4; d = 1; next } { print }' "$SRC/$1" > "$WORK/$2"
+}
+g2_inner box_prism2.msh g2_p2f.msh
+g2_reject "18-node prisms, folded" g2_p2f.msh "prism .* is degenerate or inverted" box_prism2
+g2_inner box_prism3.msh g2_p3f.msh
+g2_reject "40-node prisms, folded" g2_p3f.msh "prism .* is degenerate or inverted" box_prism2
+g2_inner box_hex6.msh g2_h6f.msh
+g2_reject "343-node hexahedra, folded" g2_h6f.msh "hexahedron .* is degenerate or inverted" box_hex2
+g2_inner box_pyr.msh g2_yf.msh
+g2_reject "pyramids, folded" g2_yf.msh "pyramid .* is degenerate or inverted" box_pyr
+# 断面 2 次元の曲がった三角形 (要素 1 の辺の中間節点を 厚さ方向に 1 um 動かす。|det J| で積分すると黙って誤答)
+awk '/^\$Nodes/ { f = 1 } /^\$EndNodes/ { f = 0 } f && (NF == 4) && ($1 == 1356) { print $1, $2, $3, $4 - 1e-6; next } { print }' \
+	"$SRC/plate2d_p2.msh" > "$WORK/g2_t2f.msh"
+g2_reject "6-node triangles, folded (2-D)" g2_t2f.msh "triangle .* is degenerate or inverted" plate2d_p2
+# 節点の並びが逆 (det J が全部負) の要素は正しい入力
+awk '($2 == 5) && (NF == 13) { print $1, $2, $3, $4, $5, $10, $11, $12, $13, $6, $7, $8, $9; next } { print }' \
+	"$SRC/box_hex.msh" > "$WORK/g2_hneg.msh"
+g2_accept "8-node hexahedra in the reversed node order" g2_hneg.msh box_hex
+
+# (b) $Entities の数に上限が無いこと (物理タグつきの点を 5000 個足す。体積は表の最後に並ぶ)
+awk '/^\$Entities/ { print; getline; print $1 + 5000, $2, $3, $4
+		for (i = 0; i < 5000; i++) print 100000 + i, "0 0 0 1 77"; next } { print }' \
+	"$SRC/box_tet_41.msh" > "$WORK/g2_ent41.msh"
+g2_accept "Gmsh 4.1 with 5000 more entities" g2_ent41.msh
+awk '/^\$Entities/ { print; getline; print $1 + 5000, $2, $3, $4
+		for (i = 0; i < 5000; i++) print 100000 + i, "1 77"; next } { print }' \
+	"$SRC/box_3.msh" > "$WORK/g2_ent3.msh"
+g2_accept "Gmsh 3.0 with 5000 more entities" g2_ent3.msh
+# 電極の面が 9 個目の物理グループとして電極に入っていても電極のままであること (以前は 8 個を越えた分が黙って落ちた)
+awk '/^\$Entities/ { e = 1 } /^\$EndEntities/ { e = 0 }
+	e && (NF == 10) && ($9 == 10) { print $1, $2, $3, $4, $5, $6, $7, "9 71 72 73 74 75 76 77 78 10 0"; next } { print }' \
+	"$SRC/box_tet_41.msh" > "$WORK/g2_ent9.msh"
+g2_accept "an electrode face in nine physical groups (4.1)" g2_ent9.msh
+
+# (c) 対応しない面・体積の要素型は弾き、点・線分は黙って飛ばす
+g2_add22() {	# g2_add22 <出力> <足す要素の行 ("/" 区切り)>
+	awk -v add="$2" '/^\$Elements/ { print; getline; n = split(add, a, "/"); print $1 + n
+		for (i = 1; i <= n; i++) print a[i]; next } { print }' "$SRC/box_tet.msh" > "$WORK/$1"
+}
+g2_add22 g2_t14.msh "90001 14 2 1 1 1 2 3 4 5 6 7 8 9 10 11 12 13 14"
+g2_reject "14-node pyramids (2.2)" g2_t14.msh "element type 14 is not supported"
+g2_add22 g2_t20.msh "90001 20 2 10 1 1 2 3 4 5 6 7 8 9"
+g2_reject "incomplete cubic triangles (2.2)" g2_t20.msh "element type 20 is not supported"
+g2_add22 g2_low.msh "90001 15 2 5 1 1/90002 1 2 5 1 1 2/90003 8 2 5 1 1 2 3/90004 26 2 5 1 1 2 3 4/90005 62 2 5 1 1 2 3 4 5 6 7/90006 15 0 1"
+g2_accept "points and lines are skipped (2.2)" g2_low.msh
+awk '/^\$Elements/ { print; getline; print $1 + 1, $2 + 1, $3, $4; print "3 1 14 1"
+		print "90001 1 2 3 4 5 6 7 8 9 10 11 12 13 14"; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_t14_41.msh"
+g2_reject "14-node pyramids (4.1)" g2_t14_41.msh "element type 14 is not supported"
+awk '/^\$Elements/ { print; getline; print $1 + 1, $2 + 1, $3, $4; print "1 1 62 1"
+		print "90001 1 2 3 4 5 6 7"; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_low_41.msh"
+g2_accept "lines are skipped (4.1)" g2_low_41.msh
+awk '/^\$Elements/ { print; getline; print $1 + 1; print "90001 14 1 14 1 2 3 4 5 6 7 8 9 10 11 12 13 14"; next } { print }' \
+	"$SRC/box_3.msh" > "$WORK/g2_t14_3.msh"
+g2_reject "14-node pyramids (3.0)" g2_t14_3.msh "element type 14 is not supported"
+# バイナリ (2.2) : 節点 4 個 (座標 0) と、読み飛ばす 6 次の線分 (型 62)・型 14 のブロックだけの小さなファイル
+g2_z8='\000\000\000\000\000\000\000\000'
+g2_bin() {	# g2_bin <最初の節点番号 (int32 の 8 進)> : 節点の節まで
+	printf '$MeshFormat\n2.2 1 8\n\001\000\000\000\n$EndMeshFormat\n$Nodes\n4\n'
+	for i in "$1" '\002\000\000\000' '\003\000\000\000' '\004\000\000\000'; do
+		printf "$i$g2_z8$g2_z8$g2_z8"
+	done
+	printf '\n$EndNodes\n$Elements\n2\n'
+}
+{ g2_bin '\001\000\000\000'; printf '\076\000\000\000\001\000\000\000\000\000\000\000\001\000\000\000'
+	printf "$g2_z8$g2_z8$g2_z8\\000\\000\\000\\000"; printf '\016\000\000\000\001\000\000\000\000\000\000\000'; } > "$WORK/g2_t14_b.msh"
+g2_reject "14-node pyramids after a skipped line (binary 2.2)" g2_t14_b.msh "element type 14 is not supported"
+
+# (d) 節点の足りない要素の行
+awk '($1 == 257) && ($2 == 4) { print $1, $2, $3, $4, $5, $6, $7, $8; next } { print }' "$SRC/box_tet.msh" > "$WORK/g2_short.msh"
+g2_reject "element line without its last node" g2_short.msh "element 257 of type 4 has only 3 of 4 nodes"
+g2_add22 g2_short2.msh "90001 4 2"
+g2_reject "element line cut after the tag count" g2_short2.msh "the line of element 1 is too short"
+g2_add22 g2_ntag.msh "90001 4 -100000 1 1 1 2 3 4"
+g2_reject "negative tag count" g2_ntag.msh "the line of element 1 is too short"
+
+# (e) 節点番号・個数の壊れたファイルと途中で切れたファイル (以前はシグナルで落ちるか、理由なしで止まった)
+awk '/^\$Nodes/ { print; getline; print; getline; $1 = -100000 } { print }' "$SRC/box_tet.msh" > "$WORK/g2_neg.msh"
+g2_reject "negative node number (2.2)" g2_neg.msh "invalid node number -100000"
+g2_bin '\300\275\360\377' > "$WORK/g2_neg_b.msh"
+g2_reject "negative node number (binary 2.2)" g2_neg_b.msh "invalid node number -1000000"
+awk '/^\$Nodes/ { print; getline; print $1, $2, $3, "99999999999"; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_mx.msh"
+g2_reject "maxNodeTag = 99999999999 (4.1)" g2_mx.msh "invalid maximum node number 99999999999"
+awk '/^\$Nodes/ { print; getline; print $1, "8589934592", $3, $4; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_nn.msh"
+g2_reject "numNodes = 2^33 (4.1)" g2_nn.msh "too many nodes (8589934592)"
+awk '/^\$Nodes/ { print; getline; print $1 + 1, $2, $3, $4; print "2 1 0 -100000000"; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_cnt.msh"
+g2_reject "negative node block count (4.1)" g2_cnt.msh "truncated or malformed in .Nodes"
+for g2_f in box_tet:2.2 box_tet_41:4.1 box_3:3.0; do
+	awk '{ print } /^\$Nodes/ { f = 1 } f && (++n > 40) { exit }' "$SRC/${g2_f%:*}.msh" > "$WORK/g2_cutn.msh"
+	awk '{ print } /^\$Elements/ { f = 1 } f && (++n > 40) { exit }' "$SRC/${g2_f%:*}.msh" > "$WORK/g2_cute.msh"
+	g2_r="truncated or malformed in .Nodes"
+	[ "$g2_f" = box_3:3.0 ] && g2_r="cannot parse node"
+	g2_reject "file cut inside \$Nodes (${g2_f#*:})" g2_cutn.msh "$g2_r"
+	g2_reject "file cut inside \$Elements (${g2_f#*:})" g2_cute.msh "truncated or malformed in .Elements"
+done
+# 最後の節点番号の途中 (567 -> 56) で切れた行と、実際より小さい個数は、要素が違うまま・足りないまま解けてしまう
+awk '/^\$Elements/ { f = 1 } f && ($1 == 2560) { printf "%s", substr($0, 1, length($0) - 1); exit } { print }' "$SRC/box_tet.msh" > "$WORK/g2_mid.msh"
+g2_reject "file cut inside the last node number (2.2)" g2_mid.msh "truncated or malformed in .Elements"
+awk '/^\$Elements/ { print; getline; print $1 - 1; next } { print }' "$SRC/box_tet.msh" > "$WORK/g2_less.msh"
+g2_reject "one element more than the count (2.2)" g2_less.msh "EndElements does not follow the last item"
+awk '/^\$Elements/ { print; getline; print $1 - 1, $2, $3, $4; next } { print }' "$SRC/box_tet_41.msh" > "$WORK/g2_less41.msh"
+g2_reject "one element block more than the count (4.1)" g2_less41.msh "EndElements does not follow the last item"
+awk '/^\$ELM/ { print; getline; print $1 - 1; next } { print }' "$SRC/box_1.msh" > "$WORK/g2_less1.msh"
+g2_reject "one element more than the count (1.x)" g2_less1.msh "ENDELM does not follow the last item"
+awk '{ print } /^\$Nodes/ { f = 1 } f { s = s $0 "\n" } /^\$EndNodes/ { f = 0; print s }' "$SRC/box_tet.msh" > "$WORK/g2_twice.msh"
+g2_reject "two node sections" g2_twice.msh "more than one node section"
+awk '{ print } /^\$Elements/ { f = 1 } f { s = s $0 "\n" } /^\$EndElements/ { f = 0; print s }' "$SRC/box_tet.msh" > "$WORK/g2_twice.msh"
+g2_reject "two element sections" g2_twice.msh "more than one .Elements section"
+# 領域の要素が 2 つの物理グループにある格子 (2.2 は要素を 2 回書く) は剛性が 2 重になる (C がちょうど 2 倍だった)
+awk '/^\$Elements/ { f = 1; print; getline; next } /^\$EndElements/ { f = 0; print n; for (i = 1; i <= n; i++) print e[i]; print; next }
+	f { e[++n] = $0; if ($2 == 4) { $1 = 100000 + n; $4 = 77; s = $0; e[++n] = s } next } { print }' "$SRC/box_tet.msh" > "$WORK/g2_dup.msh"
+g2_reject "domain elements in two physical groups (2.2)" g2_dup.msh "listed twice"
+# 4.1 の断面 2 次元の格子 : 面 2 を 2 つのグループに入れる
+awk '/^\$Entities/ { f = 1 } /^\$EndEntities/ { f = 0 } f && ($1 == 2) && (NF > 8) && ($8 == 1) && ($9 == 1) { $8 = "2 1 7"; $9 = "" } { print }' \
+	"$SRC/plate2d_41.msh" > "$WORK/g2_dup41.msh"
+g2_reject "2-D domain in two physical groups (4.1)" g2_dup41.msh "listed twice" plate2d_41
+# 三角形 2 枚を四角形 1 枚にした断面 2 次元の格子 : 四角形は組み立てないので穴があく
+awk '/^\$Elements/ { print; getline; print $1 - 1; f = 1; next } /^\$EndElements/ { f = 0 }
+	f && ($2 == 2) && !d { if (!h) { h = $0; a = $(NF - 2); b = $(NF - 1); c = $NF; next }
+		$2 = 3; $0 = $0 " " a; d = 1 } { print }' "$SRC/plate2d.msh" > "$WORK/g2_quad.msh"
+g2_reject "quadrilaterals in a 2-D mesh" g2_quad.msh "triangles only" plate2d_dc
+
+echo "[fieldout ports] every port and mode is written, however many there are"
+# 7 ポート x C L R = 節点 21 本・要素 21 本 (以前は 16 本を越えた分が黙って落ちた)
+g2_fo() {	# g2_fo <解析>
+	{ echo "OpenFEM 1 0"; echo "title = seven ports"
+	  echo "xmesh = 0 16 16e-3"; echo "ymesh = 0 4 4e-3"; echo "zmesh = 0 1 1e-3"
+	  echo "material = 2 0.1"; echo "geometry = 2 1 0 16e-3 0 4e-3 0 1e-3"
+	  echo "conductor = 0 1 0 16e-3 0 0 0 1e-3"
+	  for p in 1 2 3 4 5 6 7; do echo "conductor = $p 1 $((2 * p))e-3 $((2 * p))e-3 4e-3 4e-3 0 1e-3"; done
+	  echo "analysis = $1"; echo "tline = Z"; echo "fieldout = 1"; echo "solver = 5000 1000 1e-12"; echo "end"; } > "$WORK/g2_fo.ofe"
+	g2_run g2_fo.ofe
+	[ "$g2_rc" -eq 0 ] || { echo "  $1 : exit code $g2_rc -> NG" >&2; status=1; }
+}
+g2_pick() { awk '($1 == "SCALARS") || ($1 == "VECTORS") { f = ($2 == "phi_R_port7") || ($2 == "E_R_port7") } f { print }' "$WORK/ofe_field.vtk"; }
+g2_fo "C L R"
+g2_ns=$(grep -c '^SCALARS phi_[CLR]_port[1-7] ' "$WORK/ofe_field.vtk" || true)
+g2_nv=$(grep -c '^VECTORS E_[CLR]_port[1-7] ' "$WORK/ofe_field.vtk" || true)
+if [ "$g2_ns" = 21 ] && [ "$g2_nv" = 21 ]; then g2_r=OK; else g2_r=NG; status=1; fi
+echo "  C L R with 7 ports : $g2_ns node arrays, $g2_nv cell vectors (expected 21, 21) -> $g2_r"
+g2_pick > "$WORK/g2_f1.txt"
+g2_fo R
+g2_pick > "$WORK/g2_f2.txt"
+if [ -s "$WORK/g2_f1.txt" ] && cmp -s "$WORK/g2_f1.txt" "$WORK/g2_f2.txt"; then g2_r=OK; else g2_r=NG; status=1; fi
+echo "  the last port of C L R == the same port of R alone : $g2_r"
+
+echo "[spice netlist] ofe_circuit.sp solved at its nodes == the matrices of rlc.csv ..."
+# 回路の側から見る検査。ngspice は CI に無いので、出力したネットリスト (R / L / C / K / V / H) を修正節点法で
+# 解いて (awk、複素)、端子から見た行列が rlc.csv と一致することを見る。素子の名前や数は見ないので、
+# 素子を落とす・符号や向きを誤る・節点をつなぎ違えるのどれでも落ちる。
+cat > "$WORK/g3_spice.awk" <<'EOF'
+# awk -v w=<omega> -v drive="IN1 IN2" -v ground="OUT1 OUT2" -f g3_spice.awk ofe_circuit.sp
+# drive の節点に 1 つずつ 1 A を流し込み (他は開放)、全 drive 節点の電圧 Z を "b a Re Im" で出す
+function node(s) { if (s in gnd) return 0; if (!(s in id)) id[s] = ++nn; return id[s] }
+function add(i, j, re, im) { if (i && j) { ar[i, j] += re; ai[i, j] += im } }
+function adm(p, q, re, im) { add(p, p, re, im); add(q, q, re, im); add(p, q, -re, -im); add(q, p, -re, -im) }
+BEGIN { gnd["GND"] = 1; m = split(ground, t, " "); for (i = 1; i <= m; i++) gnd[t[i]] = 1; nd = split(drive, d, " ") }
+{ sub(/\r$/, "") }	# Windows の改行
+/^[*.]/ || (NF == 0) { next }
+{ ne++; el[ne] = $1; ty[ne] = substr($1, 1, 1)
+  if (ty[ne] == "K") { a1[ne] = $2; a2[ne] = $3; val[ne] = $4; next }
+  p1[ne] = node($2); p2[ne] = node($3); val[ne] = $NF
+  if (ty[ne] == "H") a1[ne] = $4
+  if (ty[ne] ~ /[LVH]/) br[$1] = ++nb
+  if (ty[ne] == "L") lv[$1] = $4 }
+END {
+  for (i = 1; i <= nd; i++) node(d[i])
+  for (e = 1; e <= ne; e++) {
+    if (ty[e] == "R") adm(p1[e], p2[e], 1 / val[e], 0)
+    else if (ty[e] == "C") adm(p1[e], p2[e], 0, w * val[e])
+    else if (ty[e] == "K") {
+      x = nn + br[a1[e]]; y = nn + br[a2[e]]; g = w * val[e] * sqrt(lv[a1[e]] * lv[a2[e]])
+      add(x, y, 0, -g); add(y, x, 0, -g) }
+    else {
+      x = nn + br[el[e]]
+      add(p1[e], x, 1, 0); add(p2[e], x, -1, 0); add(x, p1[e], 1, 0); add(x, p2[e], -1, 0)
+      if (ty[e] == "L") add(x, x, 0, -w * val[e])
+      if (ty[e] == "H") add(x, nn + br[a1[e]], -val[e], 0) }
+  }
+  n = nn + nb
+  for (a = 1; a <= nd; a++) ar[id[d[a]], n + a] = 1
+  for (k = 1; k <= n; k++) {
+    p = 0; big = 0
+    for (i = k; i <= n; i++) { v = ar[i, k] ^ 2 + ai[i, k] ^ 2; if (v > big) { big = v; p = i } }
+    if (!p) { print "singular"; exit }
+    if (p != k) for (j = k; j <= n + nd; j++) {
+      v = ar[k, j]; ar[k, j] = ar[p, j]; ar[p, j] = v; v = ai[k, j]; ai[k, j] = ai[p, j]; ai[p, j] = v }
+    for (i = 1; i <= n; i++) if (i != k) {
+      fr = (ar[i, k] * ar[k, k] + ai[i, k] * ai[k, k]) / big; fi = (ai[i, k] * ar[k, k] - ar[i, k] * ai[k, k]) / big
+      if (fr != 0 || fi != 0) for (j = k; j <= n + nd; j++) {
+        u = ar[k, j]; v = ai[k, j]; ar[i, j] -= fr * u - fi * v; ai[i, j] -= fr * v + fi * u } }
+  }
+  for (b = 1; b <= nd; b++) for (a = 1; a <= nd; a++) {
+    i = id[d[b]]; u = ar[i, i]; v = ai[i, i]; x = ar[i, n + a]; y = ai[i, n + a]; g = u * u + v * v
+    printf "%d %d %.9e %.9e\n", b, a, (x * u + y * v) / g, (y * u - x * v) / g }
+}
+EOF
+g3_run() {	# g3_run <名前> : $WORK/<名前>.ofe を解いて ofe_post まで (ポストの標準出力は g3_post.txt)
+	rm -f "$WORK/ofe.out" "$WORK/rlc.csv" "$WORK/ofe_circuit.sp"
+	(cd "$WORK" && "$OFE" -n 1 "$1.ofe" > /dev/null 2>&1 && "$OFE_POST" > g3_post.txt 2>&1) || { echo "  $1 : the run failed -> NG" >&2; status=1; }
+}
+g3_ok() {	# g3_ok <ラベル> <awk の条件が真なら 1> [値]
+	if [ "$2" = 1 ]; then echo "  $1 : ${3:-} -> OK"; else echo "  $1 : ${3:-} -> NG"; status=1; fi
+}
+g3_z() {	# g3_z <ラベル> <np> <f> <drive> <ground> <R の名前> <L の名前> <長さ> <許容> : Z = (R + jωL) 長さ
+	g3_w=$(awk -v f="$3" 'BEGIN{ printf "%.15e", 2 * 3.14159265358979324 * f }')
+	awk -v w="$g3_w" -v drive="$4" -v ground="$5" -f "$WORK/g3_spice.awk" "$WORK/ofe_circuit.sp" > "$WORK/g3_z.txt"
+	res=$(awk -F'[ ,]' -v np="$2" -v w="$g3_w" -v rn="$6" -v ln="$7" -v len="$8" -v tol="$9" '
+		{ sub(/\r$/, "") }
+		NR == FNR { if (NF == 2 && ($1 == rn || $1 == ln)) { q = $1; next }
+		            if (q != "" && $1 ~ /^[0-9]+$/) { for (j = 1; j <= np; j++) m[q, $1, j] = $(j + 1) }
+		            if (NF == 0) q = ""; next }
+		NF == 4 { n++; r = m[rn, $1, $2] * len; x = w * m[ln, $1, $2] * len
+		          dr = $3 - r; if (dr < 0) dr = -dr; dx = $4 - x; if (dx < 0) dx = -dx
+		          sr = m[rn, $1, $1] * len; sx = w * m[ln, $1, $1] * len
+		          if (sr <= 0 || sx <= 0) bad = 1; else { if (dr / sr > e) e = dr / sr; if (dx / sx > e) e = dx / sx } }
+		END { printf "%s (%d entries, max err %.1e)", (n == np * np && !bad && e <= tol) ? "OK" : "NG", n, e }' "$WORK/rlc.csv" "$WORK/g3_z.txt")
+	echo "  $1 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+
+# (a) 抵抗のある帰路と誘電損を持つ結合線路 (2 ポート、3 段)。Rs の非対角 (帰路の共有) と G の非対角が回路に入ること
+sed -e 's/^xmesh.*/xmesh = -4e-3 8 -1.2e-3 24 1.2e-3 8 4e-3/' -e 's/^ymesh.*/ymesh = -0.035e-3 1 0 4 0.4e-3 1 0.435e-3 12 4e-3/' \
+	-e 's/^conductor = 0 .*/conductor = 0 1 -4e-3 4e-3 -0.035e-3 0 0 1e-4/' -e 's/^nsection.*/nsection = 3/' \
+	"$SRC/coupled_microstrip.ofe" > "$WORK/g3_cm0.ofe"
+sed 's/^analysis.*/analysis = C L R\
+tand = 2 0.02\
+frequency = 1e9\
+conductorsigma = 0 5.8e5\
+conductorsigma = 1 5.8e7\
+conductorsigma = 2 2.9e7/' "$WORK/g3_cm0.ofe" > "$WORK/g3_cm.ofe"
+g3_run g3_cm
+# 直列 : 出口を接地し 1 kHz (並列分は 1e-4 以下)。R_ii で割った誤差なので、非対角が無ければ 0.5 以上になる
+g3_z "2 lossy lines over a resistive ground : series Z == (Rs + jwL) l" 2 1e3 "IN1 IN2" "OUT1 OUT2" Rs L 5e-2 1e-3
+# 並列 : 入口を開放し w = 0。(Z G l)_ij = 単位行列
+g3_shunt() {	# g3_shunt <ラベル>
+	awk -v w=0 -v drive="OUT1 OUT2" -f "$WORK/g3_spice.awk" "$WORK/ofe_circuit.sp" > "$WORK/g3_z.txt"
+	res=$(awk -v g11="$(value_ij G 1 1)" -v g12="$(value_ij G 1 2)" -v g22="$(value_ij G 2 2)" '{ z[$1, $2] = $3 }
+		END { l = 5e-2; a = (z[1,1] * g11 + z[1,2] * g12) * l - 1; b = (z[1,1] * g12 + z[1,2] * g22) * l
+		      c = (z[2,1] * g12 + z[2,2] * g22) * l - 1; e = sqrt(a * a + b * b + c * c)
+		      printf "%s (err %.1e, G12 = %.3e)", (NR == 4 && g12 < 0 && e <= 1e-3) ? "OK" : "NG", e, g12 }' "$WORK/g3_z.txt")
+	echo "  $1 : shunt Z == inv(G l) : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+g3_shunt "the same lines"
+# C を解かない (線路間の節点名を C の分岐の中で作っていると壊れる)
+sed 's/^analysis.*/analysis = R/' "$WORK/g3_cm.ofe" > "$WORK/g3_cmr.ofe"
+g3_run g3_cmr
+g3_shunt "analysis R alone"
+# 理想導体の帰路・無損失なら追加の素子は出ない (従来の出力のまま)
+sed 's/^analysis.*/analysis = C L\
+conductorsigma = 1 5.8e7\
+conductorsigma = 2 5.8e7/' "$WORK/g3_cm0.ofe" > "$WORK/g3_cmi.ofe"
+g3_run g3_cmi
+g3_n=$(awk '/^(H|VS|RGM|V)/ { x++ } /^R[12]_/ { r++ } /^\*.*warning/ { x++ } END { print x + 0, r + 0 }' "$WORK/ofe_circuit.sp")
+g3_ok "ideal ground : no H / VS / RGM elements, 6 series R" "$([ "$g3_n" = "0 6" ] && echo 1)" "$g3_n"
+
+# (b) 断面 2 次元の渦電流 (F) の 2 ポート : R(f) の非対角 (帰路の板の共有と近接効果)
+printf 'OpenFEM 1 0\ntitle = three plates\nxmesh = 0 2 1e-3\nymesh = 0 6 0.05e-3 4 0.25e-3 6 0.30e-3 4 0.50e-3 6 0.55e-3\nzmesh = 0 1 1e-4\nconductor = 0 1 0 1e-3 0 0.05e-3 0 1e-4\nconductor = 1 1 0 1e-3 0.25e-3 0.30e-3 0 1e-4\nconductor = 2 1 0 1e-3 0.50e-3 0.55e-3 0 1e-4\nconductorsigma = 0 5.8e6\nconductorsigma = 1 5.8e7\nconductorsigma = 2 5.8e7\nanalysis = F\ntline = Z\nfrequency = 1e6\nlinelength = 0.1\nnsection = 2\nsolver = 200000 5000 1e-12\nend\n' > "$WORK/g3_f2.ofe"
+g3_run g3_f2
+g3_z "3 plates, analysis F : series Z == (R(f) + jwL(f)) l" 2 1e6 "IN1 IN2" "OUT1 OUT2" Rf Lf 0.1 1e-5
+
+# (c) 3 次元の渦電流 (A) : 1 ポート、端面を 2 つに分けた 2 ポート (棒を共有するので R12 / R11 = 0.87)、交流の発熱
+cat > "$WORK/g3_split.awk" <<'EOF'
+/^\$Nodes/ { n = 1; print; next }
+/^\$EndNodes/ { n = 0 }
+/^\$Elements/ { e = 1; print; next }
+/^\$EndElements/ { e = 0 }
+n && NF == 4 { z[$1] = $4 }
+e && NF > 4 && $4 == 11 { s = 0; for (i = 4 + $3; i <= NF; i++) s += z[$i]; s /= (NF - 3 - $3)
+	$4 = (s < 0.35e-3) ? 11 : (s > 0.65e-3) ? 12 : 13 }
+{ print }
+EOF
+cp "$SRC/bar_tet_c.msh" "$WORK/g3_b1.msh"
+awk -f "$WORK/g3_split.awk" "$SRC/bar_tet_c.msh" > "$WORK/g3_b2.msh"
+sed -e 's/bar_hex.msh/g3_b1.msh/' "$SRC/bar_hex.ofe" > "$WORK/g3_a1.ofe"
+sed -e 's/bar_hex.msh/g3_b2.msh/' -e 's/^electrode = 11 1/electrode = 11 1\
+electrode = 12 2/' "$SRC/bar_hex.ofe" > "$WORK/g3_a2.ofe"
+sed -e 's/^analysis.*/analysis = A\
+kthermal = 2 400\
+convection = 50 20\
+thermal = 5/' "$WORK/g3_a1.ofe" > "$WORK/g3_ath.ofe"
+g3_run g3_a1
+g3_z "3-D eddy current, 1 port : Z(IN1) == R(f) + jwL(f)" 1 1e5 IN1 "" Rf Lf 1 1e-5
+g3_ok "3-D eddy current : no warning" "$(grep -qi warning "$WORK/g3_post.txt" || echo 1)"
+g3_run g3_a2
+g3_z "3-D eddy current, 2 ports : Z == R(f) + jwL(f)" 2 1e5 "IN1 IN2" "" Rf Lf 1 1e-5
+g3_run g3_ath
+g3_z "3-D eddy current heating : Z(IN1) == R(f) + jwL(f)" 1 1e5 IN1 "" Rf Lf 1 1e-5
+# R との併用 : DC の抵抗は R(f) と同じ電流路なので並列に入れない (入れると低周波の抵抗が半分になる)
+sed 's/^analysis.*/analysis = R A/' "$WORK/g3_a2.ofe" > "$WORK/g3_ara.ofe"
+g3_run g3_ara
+g3_z "3-D eddy current + DC resistance, 2 ports : Z == R(f) + jwL(f)" 2 1e5 "IN1 IN2" "" Rf Lf 1 1e-5
+# 過渡解析は行列を持たない : 空の回路を黙って書かない
+sed 's/^analysis.*/analysis = A\
+transient = 1e-5 2/' "$WORK/g3_a1.ofe" > "$WORK/g3_atr.ofe"
+g3_run g3_atr
+g3_ok "transient (no matrices) : ofe_post warns that the subcircuit is empty" "$(grep -q 'warning.*empty' "$WORK/g3_post.txt" && echo 1)"
+
+# (d) C + L + F の Z0 / eps_eff は ofe.log と同じ (TEM の L。L(f) を使うと空気の線路で eps_eff = 1.17)
+sed 's/^analysis.*/analysis = C L F/' "$SRC/plate_line_ac.ofe" > "$WORK/g3_clf.ofe"
+g3_run g3_clf
+compare "C L F : eps_eff of an air line" "$(scalar_of eps_eff)" 1 1e-6
+compare "C L F : Z0 of rlc.csv == ofe.log" "$(scalar_of 'Z0 [ohm]')" "$(awk '$1 == "Z0" { print $3 }' "$WORK/ofe.log")" 1e-6
+
+# ---- 省いた積分・解き直しの高速化 ----
+#
+# どれも答えには出ない (1 スレッドでビット単位で同じ) ので、働いていることをログの数で見る :
+#   (a) 直線探索の最後の試行がそのまま次の x なら、その積分点の状態 (H, M) を使い回す。使い回しの誤り (古い状態を使う等) は、
+#       更新の緩和 0.999 (試行した点と次の x が違うので使い回せない) の答えと比べる
+#   (b) ΔB = 0 の点 (各刻みの最初の評価の全部の点) は部分刻みの積分を省く
+#   (c) 熱連成の直流の電気の段は σ(T) と電流が変わらなければ解き直さない
+# J-A の H の刻みの積分は重いので、3 次元は一部の四面体だけを J-A の材料に付け替えた格子で見る
+echo "[skipped work] states reused after a line search, no integration for dB = 0, conduction solves only when sigma(T) changes"
+g4_run() {	# g4_run <名前> : <名前>.ofe を 1 スレッドで解いて <名前>.log / .csv に
+	rm -f "$WORK/ofe_transient.csv"
+	(cd "$WORK" && "$OFE" -n 1 "$1.ofe" > /dev/null 2>&1) || { echo "  $1 : the run failed -> NG" >&2; status=1; }
+	cp "$WORK/ofe.log" "$WORK/$1.log"
+	cp "$WORK/ofe_transient.csv" "$WORK/$1.csv" 2> /dev/null || : > "$WORK/$1.csv"
+}
+g4_reuse() {	# g4_reuse <ラベル> <名前> <1 : 全部使い回す | 0 : 1 回も使い回さない>
+	res=$(awk -v want="$3" '/evaluations after a line search reused its state/ { r = $5 + 0; n = $7 + 0; f++ }
+		END { printf "%s (%d of %d)", ((f == 1) && (n > 0) && (want ? (r >= 0.8 * n) : (r == 0))) ? "OK" : "NG", r, n }' "$WORK/$2.log")
+	echo "  $1 : $(if [ "$3" = 1 ]; then echo "the line-search state is reused"; else echo "nothing to reuse with relaxation 0.999"; fi) : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+g4_zero() {	# g4_zero <ラベル> <名前> <刻みの数 x 積分点の数の下限>
+	res=$(awk -v lo="$3" '/point evaluations with no change of B needed no integration/ { n = $3; f++ } END { printf "%s (%d points, at least %d)", ((f == 1) && (n >= lo)) ? "OK" : "NG", n, lo }' "$WORK/$2.log")
+	echo "  $1 : points with dB = 0 are not integrated : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+# 3 次元 : 1 次 (eddy3d.c)、2 次 (eddy3d_p2.c)、3 次 (eddy3d_pr.c) の四面体。1 刻みで飽和の膝をまたぐ (H の刻みの積分 + 直線探索)
+for g4_c in "1 bar_tet_c 4 50 8" "2 bar_tet2c 11 90 9" "3 bar_ho3c 29 50 7"; do
+	set -- $g4_c
+	awk -v ty="$3" -v ev="$4" '/^\$Elements/ { f = 1 } /^\$EndElements/ { f = 0 } f && (NF > 5) && ($2 == ty) { if ((++n % ev) == 0) $4 = 2 } { print }' "$SRC/$2.msh" > "$WORK/g4_$1.msh"
+	for g4_rx in 1 0.999; do
+		grep -v '^#' "$SRC/bar_eddy.ofe" | awk -v m="g4_$1.msh" -v rx="$g4_rx" '/^mesh/ { print "mesh = " m; next } /^(frequency|solver)/ { next }
+			/^material/ { print; print; next } /^region/ { print; print "region = 2 3"; next }
+			/^analysis/ { if (m != "g4_1.msh") { print "gauge = 1"; print "direct = 1" } print "ja = 3 1.6e6 1100 1.6e-3 400 0.2"; print "nlsolver = 50 1e-8 " rx
+				print "solver = 100000 20000 1e-9"; print "transient = 2e-6 1" } { print }' > "$WORK/g4_e$1_$g4_rx.ofe"
+		g4_run "g4_e$1_$g4_rx"
+	done
+	g4_reuse "order-$1 tetrahedra" "g4_e$1_1" 1
+	g4_reuse "order-$1 tetrahedra" "g4_e$1_0.999" 0
+	compare "order-$1 tetrahedra : W_mag(t_end), reused == integrated again [J]" "$(awk -F, 'END { print $5 }' "$WORK/g4_e$1_1.csv")" "$(awk -F, 'END { print $5 }' "$WORK/g4_e$1_0.999.csv")" 1e-6
+	# 使い回した回に傾きの差分を足し忘れると、答えは同じで回数だけが増える
+	in_range "order-$1 tetrahedra : number of iterations" "$(awk -F, 'END { print $7 }' "$WORK/g4_e$1_1.csv")" 1 "$5"
+	# 刻み 1 の最初の評価は全部の点が ΔB = 0 (その後は H の刻みの積分に切り替わる)
+	g4_zero "order-$1 tetrahedra" "g4_e$1_1" "$(awk '/nonlinear : [0-9]+ tetrahedra/ { print (($5 == "x") ? $3 * $6 : $3); exit }' "$WORK/g4_e$1_1.log")"
+done
+# 1 刻みで反対の飽和まで戻す電圧は J-A の積分が ΔB を追えない : 直線探索の状態を使い回しても「収束と認めない」のまま
+sed -e 's/^transient.*/transient = 8e-6 4/;s/^end/waveform = 0 1 2e-6 1 2.0001e-6 -1 1 -1/' "$WORK/g4_e1_1.ofe" > "$WORK/g4_rev.ofe"
+echo end >> "$WORK/g4_rev.ofe"
+(cd "$WORK" && "$OFE" -n 1 g4_rev.ofe > /dev/null 2>&1) && g4_rc=0 || g4_rc=$?
+if [ "$g4_rc" != 0 ] && grep -q "did not converge at step 2 " "$WORK/ofe.log" && grep -q "the J-A model could not follow the B change of this step at" "$WORK/ofe.log"; then
+	echo "  a reversal the J-A model cannot follow is still rejected -> OK"
+else
+	echo "  a reversal the J-A model cannot follow : exit code $g4_rc, not rejected -> NG"; status=1
+fi
+# 断面 2 次元 : 電流掃引 (未磁化から 1 刻みで 4 A) と過渡解析。掃引は構造格子 / 三角形、スカラー / ベクトルで経路が 4 つある
+cp "$SRC/plate2d.msh" "$WORK/"
+for g4_rx in 1 0.999; do
+	sed -e "s/^currentsweep.*/currentsweep = 4/;s/^nlsolver.*/nlsolver = 40 1e-7 $g4_rx/" "$SRC/plate_line_ja.ofe" > "$WORK/g4_s_$g4_rx.ofe"
+	sed -e "s/^current = .*/current = 100/;s/^transient.*/transient = 1e-3 2/;s/^nlsolver.*/nlsolver = 40 1e-7 $g4_rx/" "$SRC/plate_line_ja_eddy.ofe" > "$WORK/g4_t_$g4_rx.ofe"
+	g4_run "g4_s_$g4_rx"
+	g4_run "g4_t_$g4_rx"
+	if [ "$g4_rx" = 1 ]; then g4_w=1; else g4_w=0; fi
+	g4_reuse "2-D current sweep" "g4_s_$g4_rx" "$g4_w"
+	g4_reuse "2-D transient" "g4_t_$g4_rx" "$g4_w"
+done
+g4_col() { awk -v c="$2" '/^ +step +I \[A\] +H \[A/ { f = 1; next } /hysteresis work/ { f = 0 } f && ($1 == "1") && (NF == 6) { print $c }' "$WORK/$1.log"; }
+awk '/^jasub/ { print "javector = 1" } { print }' "$WORK/g4_s_1.ofe" > "$WORK/g4_sv.ofe"
+for g4_c in 0 1; do
+	awk -v jv="$g4_c" '/^region = 1 2/ { print; print "ja = 2 1.6e6 1100 1.6e-3 400 0.2"; next }
+		/^current/ { print "current = 1.0"; print "currentsweep = 4"; print "jasub = 40"; print "nlsolver = 40 1e-7 1"; if (jv) print "javector = 1"; next } { print }' "$SRC/plate2d_dc.ofe" > "$WORK/g4_tri$g4_c.ofe"
+done
+for g4_c in "g4_s_1 4 structured, scalar" "g4_sv 4 structured, vector" "g4_tri0 23 triangles, scalar" "g4_tri1 9 triangles, vector"; do
+	set -- $g4_c; g4_n=$1; g4_m=$2; shift; shift
+	if [ "$g4_n" != g4_s_1 ]; then
+		g4_run "$g4_n"
+		g4_reuse "2-D current sweep, $*" "$g4_n" 1
+	fi
+	compare "2-D current sweep, $* : B at 4 kA/m, reused == integrated again [T]" "$(g4_col "$g4_n" 4)" "$(g4_col g4_s_0.999 4)" 1e-5
+	# 使い回した回に傾きの差分を足し忘れると、答えは同じで回数だけが増える
+	in_range "2-D current sweep, $* : number of iterations" "$(g4_col "$g4_n" 6)" 1 "$g4_m"
+done
+compare "2-D transient : B_mean(t_end), reused == integrated again [T]" "$(awk -F, 'END { print $5 }' "$WORK/g4_t_1.csv")" "$(awk -F, 'END { print $5 }' "$WORK/g4_t_0.999.csv")" 1e-6
+# 細かい刻みの掃引 (スカラーとベクトル、面内で 90 度回した断面) : 省くのは各刻みの最初の評価だけ = ちょうど 3 点 x (4 x 20 セル) x 8 点。
+# 最後の刻みは ΔB が小さい (0.5005 -> 0.5 A) が 0 ではないので省かない。1 成分だけが 0 の点 (回した断面) も省かない
+g4_only() {	# g4_only <ラベル> <名前> <数>
+	res=$(awk -v w="$3" '/point evaluations with no change of B needed no integration/ { n = $3; f++ } END { printf "%s (%d points, expected %d)", ((f == 1) && (n == w)) ? "OK" : "NG", n, w }' "$WORK/$2.log")
+	echo "  $1 : only the points with dB = 0 are skipped : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+sed 's/^currentsweep.*/currentsweep = 1 0.5005 0.5/' "$SRC/plate_line_ja.ofe" > "$WORK/g4_sc.ofe"
+awk '/^jasub/ { print "javector = 1" } { print }' "$WORK/g4_sc.ofe" > "$WORK/g4_v.ofe"
+awk '/^xmesh/ { sub(/^xmesh/, "ymesh") } /^ymesh = 0 20/ { sub(/^ymesh/, "xmesh") }
+	/^(geometry|conductor)/ { print $1, $2, $3, $4, $7, $8, $5, $6, $9, $10; next } { print }' "$WORK/g4_v.ofe" > "$WORK/g4_vr.ofe"
+g4_run g4_sc
+g4_run g4_v
+g4_run g4_vr
+g4_only "2-D current sweep, scalar J-A" g4_sc 1920
+g4_only "2-D current sweep, vector J-A" g4_v 1920
+g4_only "2-D current sweep, vector J-A, rotated by 90 deg" g4_vr 1920
+# 3 次元 : 弱い駆動の 2 刻み (7 要素)。異方性の自己検証は軸に沿った経路なので ΔB の 2 成分が厳密に 0
+sed -e 's/^transient.*/transient = 2e-6 2/;s/^voltage.*/voltage = 1e-3/' "$WORK/g4_e1_1.ofe" | awk '/^ja =/ { print; print "jaaxis = 3 x 1.6e6 1100 1.6e-3 400 0.2"; next } { print }' > "$WORK/g4_w.ofe"
+g4_run g4_w
+g4_only "order-1 tetrahedra, anisotropic J-A, 1 mV" g4_w "$(awk '/nonlinear : [0-9]+ tetrahedra/ { print 2 * $3; exit }' "$WORK/g4_w.log")"
+in_range "3-D vector J-A along each axis == scalar J-A : max |dH| / max |H|" "$(awk '/J-A model check/ { print $NF; exit }' "$WORK/g4_w.log")" 0 1e-12
+# 熱連成 : α = 0 の過渡解析は 1 回だけ解く。α ≠ 0 では σ(T) が変わる回は必ず解く (R が温度で変わる)
+g4_solves() {	# g4_solves <ラベル> <名前> <最小> <最大>
+	res=$(awk -v lo="$3" -v hi="$4" '/^  conduction solves : / { n = $4; p = $6; f++ } END { printf "%s (%d solves for %d passes)", ((f == 1) && (n >= lo) && (n <= hi) && (p > n)) ? "OK" : "NG", n, p }' "$WORK/$2.log")
+	echo "  $1 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+cp "$SRC/thermal_transient.ofe" "$WORK/g4_h0.ofe"
+# 右半分だけ α ≠ 0 (σ の比較が一部の要素だけでは足りない)
+awk '/^material/ { print; print; next } /^(kthermal|heatcap) = 2/ { print; $3 = 3; print; next } /^tempco/ { print; print "tempco = 3 4e-3 20"; next }
+	/^geometry/ { print; $5 = "0.005"; $3 = 3; print; next } { print }' "$SRC/thermal_transient.ofe" > "$WORK/g4_h1.ofe"
+g4_run g4_h0
+g4_run g4_h1
+g4_solves "transient heating, alpha = 0 : one conduction solve" g4_h0 1 1
+g4_solves "transient heating, alpha = 4e-3 in one half : solved again while sigma(T) changes" g4_h1 400 100000
+res=$(awk -F, 'NR == 2 { a = $2 } NR > 2 { if (!($2 > p)) bad++; n++ } { p = $2 } END { printf "%s (%d steps, R x %.4f)", ((n == 200) && (bad == 0) && (p > 1.0001 * a)) ? "OK" : "NG", n, p / a }' "$WORK/g4_h1.csv")
+echo "  transient heating, alpha = 4e-3 in one half : R rises at every step : $res"
+case "$res" in NG*) status=1 ;; esac
 
 if [ "$status" -ne 0 ]; then
 	echo "*** RLC validation FAILED" >&2

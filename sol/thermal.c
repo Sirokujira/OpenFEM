@@ -2666,6 +2666,17 @@ static int th_pr_mesh(void)
 }
 
 
+// 直流の電気の段の直前の結果 : 要素の σ と電流がビット単位で同じなら解は同じなので、解き直さない
+// (α = 0 なら 1 回だけ、α ≠ 0 でも温度が落ち着いて σ(T) が動かなくなった回)。交流は前の解と ν から始める反復なので対象外。
+// solve_thermal が確保・解放する
+static struct {
+	int valid;
+	double cur, g;
+	double *s, *phi, *f;		// [nc], [n], [n]
+	long nsolve, npass;
+} ThEl;
+
+
 // 電気の段 : 電流 cur での発熱の節点荷重 f と *gout = 1 / R を作る。
 // DC は th_conduct + th_joule (従来の経路そのもの)、交流は eddy3d_heat_solve
 static int th_electric(FILE *fp_log, crs_t *A, const double *scell, unsigned char *fix,
@@ -2693,9 +2704,25 @@ static int th_electric(FILE *fp_log, crs_t *A, const double *scell, unsigned cha
 		ThX = zi;
 		return 0;
 	}
+	const size_t sn = (size_t)A->n * sizeof(double), sc = (size_t)th_nelem() * sizeof(double);
+	ThEl.npass++;
+	if (ThEl.valid && (cur == ThEl.cur) && (memcmp(scell, ThEl.s, sc) == 0)) {
+		memcpy(phi, ThEl.phi, sn);
+		memcpy(f, ThEl.f, sn);
+		*gout = ThEl.g;
+		return 0;
+	}
+	ThEl.valid = 0;
+	ThEl.nsolve++;
 	const int e = th_conduct(fp_log, A, scell, fix, phi, work, diag, q, it, cur, gout);
 	if (e) return e;
 	th_joule(phi, scell, f);
+	memcpy(ThEl.s, scell, sc);
+	memcpy(ThEl.phi, phi, sn);
+	memcpy(ThEl.f, f, sn);
+	ThEl.cur = cur;
+	ThEl.g = *gout;
+	ThEl.valid = 1;
 	return 0;
 }
 
@@ -3459,15 +3486,29 @@ int solve_thermal(FILE *fp_log, double *gport, double *xport)
 
 	// 交流 : A-φ の辺の情報と行列は反復の間持っておく
 	int ehopen = 0;
+	cocg_count_reset();
 	if (!ierr && th_ac() && !(MeshMode && (MeshDim == 2))) {
 		ierr = (p2tet ? eddy3d_p2_heat_open(fp_log) : prtet ? eddy3d_pr_heat_open(fp_log) : eddy3d_heat_open(fp_log));
 		ehopen = 1;
+	}
+	memset(&ThEl, 0, sizeof(ThEl));
+	if (!th_ac()) {
+		ThEl.s = (double *)malloc((size_t)nc * sizeof(double));
+		ThEl.phi = (double *)malloc((size_t)n * sizeof(double));
+		ThEl.f = (double *)malloc((size_t)n * sizeof(double));
 	}
 	if (!ierr) {
 		ierr = (TransientOn ? th_transient : th_steady)(fp_log, &A, &B, b0, kcell, tcell,
 			scell, fix, fixt, phi, work, diag, f, tn, rhs, u, gc, gr, q, gport);
 	}
+	if (!ierr && !th_ac()) {
+		fprintf(fp_log, "  conduction solves : %ld for %ld passes (sigma(T) did not change in the others)\n",
+			ThEl.nsolve, ThEl.npass);
+	}
+	free(ThEl.s); free(ThEl.phi); free(ThEl.f);
+	memset(&ThEl, 0, sizeof(ThEl));
 	if (ehopen) {
+		if (!ierr) cocg_count_log(fp_log);
 		if (p2tet) eddy3d_p2_heat_close();
 		else if (prtet) eddy3d_pr_heat_close();
 		else eddy3d_heat_close();

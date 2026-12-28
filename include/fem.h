@@ -78,6 +78,7 @@ extern "C" {
 #define MAXTEMPTAB (32)		// 温度係数の表の点数の上限
 #define EXPR_MAXOP (256)		// 位置の式 (convectionexpr / radiationexpr) の命令の数の上限
 #define EXPR_MAXSTACK (32)		// 位置の式の評価のスタックの深さの上限
+#define NAMELEN (8192)			// title と格子のファイル名の最大長 (BUFSIZ は OS で 512〜8192 と違う)
 #define EXPR_MAXLEN (1024)		// 位置の式の文字数の上限
 
 // 位置の式 f(x, y, z) を逆ポーランド記法に翻訳したもの (sol/expr.c)
@@ -205,13 +206,13 @@ typedef struct {
 
 // ---- グローバル ----
 
-EXTERN char Title[BUFSIZ];
+EXTERN char Title[NAMELEN];
 
 // 格子の種類 (0 : 構造格子, 1 : 非構造格子 (四面体))
 EXTERN int MeshMode;
 
 // 非構造格子 (Gmsh ASCII 2.2 を読む)
-EXTERN char MeshFile[BUFSIZ];
+EXTERN char MeshFile[NAMELEN];
 EXTERN int NNode;				// 節点数
 EXTERN double *Xp, *Yp, *Zp;	// 節点座標
 EXTERN int NTet;				// 四面体数
@@ -413,22 +414,22 @@ EXTERN double FreqSweep[MAXSWEEP];
 EXTERN int NSection;			// SPICE 等価回路の梯子段数
 
 // 場の出力 (fieldout キー)。solve() の途中でしか手元に無い解を溜めて最後に書く
-#define MAXFIELD (16)
 EXTERN int FieldOut;			// 1 : ofe_field.vtk を書く (既定 0)
-EXTERN int NFieldN, NFieldC;
-EXTERN char FieldNName[MAXFIELD][64];
-EXTERN double *FieldN[MAXFIELD];	// [num_node()] 節点スカラー
-EXTERN char FieldCName[MAXFIELD][64];
-EXTERN double *FieldC[MAXFIELD];	// [3*num_cell()] 要素ベクトル
+EXTERN int NFieldN, NFieldC;	// 本数 (解析とポートの数で決まり上限は無い。一覧は fieldout.c が伸ばす)
+EXTERN char (*FieldNName)[64];
+EXTERN double **FieldN;			// [NFieldN][num_node()] 節点スカラー
+EXTERN char (*FieldCName)[64];
+EXTERN double **FieldC;			// [NFieldC][3*num_cell()] 要素ベクトル
 
 // 系列の出力 (hdf5 キー)。掃引・履歴を 1 点ずつ ofe_series.h5 に追記する。
 // WITH_HDF5=OFF でビルドすると 1 を指定した時点で入力エラーになる (黙って無視しない)
 EXTERN int Hdf5Out;			// 1 : ofe_series.h5 を書く (既定 0)
 
 // 入力解釈で出た警告 (ofe.log を開く前に走るので溜めておき、後でログにも出す)
-#define MAXINWARN (16)
+#define MAXINWARN (64)
+#define INWARN_LEN (512)		// 警告 1 件の最大長 (BUFSIZ は MSVC で 512、macOS で 1024 と違う)
 EXTERN int NInputWarn;
-EXTERN char InputWarn[MAXINWARN][BUFSIZ];
+EXTERN char InputWarn[MAXINWARN][INWARN_LEN];
 
 // 電流掃引 (ヒステリシス解析)。履歴に沿って順に解く
 EXTERN int NSweep;
@@ -442,6 +443,9 @@ EXTERN int JaCoarse;			// 直前の評価で B の等分割が粗すぎた積分
 EXTERN int JaHfail;				// 直前の評価で H の刻みが上限の歩数で終わらなかった積分点の数 (その解は収束と認めない)
 EXTERN int JaNoTangent;			// 1 : 残差だけが要る (直線探索の途中。JaHstep の差分の傾きを省く)
 EXTERN int JaHcount;			// JaHstep で解き直した刻みの数 (ログ用)
+EXTERN int JaReuse;				// 1 : 積分点の H, M は同じ x で積分済み (直線探索の最後の試行)。JaHstep の差分の傾きだけを足す
+EXTERN int64_t JaNeval, JaNreuse;	// 直線探索の次の評価の回数と、そのうち直線探索の状態を使い回した回数 (ログ用)
+EXTERN int64_t JaNzero;			// ΔB = 0 で部分刻みの積分を省いた積分点の延べ数 (ログ用)
 EXTERN double *JaBn, *JaHn, *JaMn;	// 反復中の |B|, H, M
 EXTERN double *JaD, *JaDn;		// 磁化方向の基準ベクトル (符号付き B を取るため)
 EXTERN int JaSub;				// 1 ステップあたりの部分積分数

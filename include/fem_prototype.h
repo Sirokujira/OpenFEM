@@ -12,6 +12,7 @@ extern "C" {
 #include "fem.h"
 
 // input_data.c
+int copy_utf8(char *, const char *, size_t);
 int input_data(FILE *);
 void input_warn(const char *, ...);
 int material_freq(void);
@@ -213,6 +214,8 @@ double bh_h_grad(const material_t *, double, double);
 double bh_work_step(const double *, const double *);
 void assemble_ja(const double *, double *, double *);
 int ja_present(void);
+int ja_same_state(const double *, const double **, int);
+void ja_reuse_log(FILE *);
 void ja_eval(const ja_t *, double, double, double, double, double *, double *, double *);
 void ja_eval_vec(const ja_t *, const double [2], const double [2], const double [2], const double [2], const double [2], double [2], double [2], double [2][2]);
 void ja_eval_vec3(const ja_t *, const double [3], const double [3], const double [3],
@@ -260,6 +263,13 @@ void mpi_recv_dbl(double *, int, int, int);
 int solver_cocg(const crs_t *, const crs_t *, double,
 	const double *, const double *, double *, double *, const unsigned char *,
 	int, int, double, FILE *, const char *);
+int solver_cocg_from(const crs_t *, const crs_t *, double,
+	const double *, const double *, double *, double *, int, const unsigned char *,
+	int, int, double, FILE *, const char *);
+void cocg_count_reset(void);
+void cocg_count_log(FILE *);
+int solver_cocg_warm(const crs_t *, const crs_t *, const double *, const double *,
+	double *, double *, double, double, const unsigned char *, FILE *, const char *);
 
 // matutil.c
 int mat_inverse(const double *, double *, int);

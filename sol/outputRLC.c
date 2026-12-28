@@ -125,8 +125,7 @@ void writeout(FILE *fp)
 	char title[256];
 
 	memset(title, 0, sizeof(title));
-	const size_t tlen = strlen(Title);
-	memcpy(title, Title, ((tlen < sizeof(title) - 1) ? tlen : sizeof(title) - 1));
+	copy_utf8(title, Title, sizeof(title));
 
 	const int32_t flag[9] = {HaveC, HaveL, HaveR, NSection, HaveM, HaveS, HaveF, HavePfe,
 		NFreqSweep};
