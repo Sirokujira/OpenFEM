@@ -400,6 +400,9 @@ static double ja2d_resid(void *ctx, const double *x, double *r)
 }
 
 
+// J-A と B-H 曲線が混ざるとき、直線探索を入れ始める反復回数。初めから入れると J-A の固定点 (途中で残差が増えてから収束する)
+// を縛って 1 刻みが 7 → 67 回になった (実測)
+#define BH_LS_ITER 20
 #define MT_CYCLE 4		// mag_transient : 残差の 2 周期の往復とみなす連続の回数
 
 static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char *fix,
@@ -409,8 +412,15 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 	// 断面 2 次元の三角形の格子 (1 次) : 要素は三角形、J-A の状態は要素に 1 つ (assemble_ja_tri)
 	const int tri2d = (MeshMode && (MeshDim == 2));
 	const int64_t ncell = elem_count();
-	const double dt = TransientTime / TransientSteps;
+	// θ 法 (transient の 3 つめの値、0.5 = Crank-Nicolson、既定 1 = 後退 Euler) : 中間の値 Â = θ A^{n+1} + (1 − θ) A^n は
+	// 刻み θΔt の後退 Euler と同じ式を満たすので、それを t_n + θΔt の電流 で解いてから A^{n+1} = A^n + (Â − A^n) / θ に伸ばす。
+	// 刻みの仕事は (A^{n+1} − A^n) = (Â − A^n) / θ なので 1/θ 倍。J-A の履歴は中間の値の列に沿って進める
+	const double th = TransientTheta, dts = TransientTime / TransientSteps;
+	const double dt = dts * th;
 	const double scale = 1 / TlineLength;
+	// B-H 曲線があれば更新の長さを直線探索で決める (行列が厳密なヤコビアンでエネルギーが凸なので必ず収束する。
+	// 折れ線の曲線の節点をまたぐ往復を防ぐ)。J-A が無ければ固定点の安定化は要らない
+	const int bhon = bh_present(), bhonly = (bhon && !ja_present());
 	int ierr = 0;
 
 	// 渦電流の σ (導体でない材料のセル)
@@ -466,7 +476,11 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 
 	fprintf(fp_log, "  transient (eddy currents%s) : t_end = %.6e [s], %d steps (dt = %.6e [s]), "
 		"%d conducting cells in %d isolated regions (zero net current each)\n",
-		((JaB != NULL) ? " + hysteresis" : ""), TransientTime, TransientSteps, dt, nsigc, ncomp);
+		((JaB != NULL) ? (bhon ? " + hysteresis + B-H curves" : " + hysteresis") : (bhon ? " + B-H curves" : "")),
+		TransientTime, TransientSteps, dts, nsigc, ncomp);
+	if (th < 1) {
+		fprintf(fp_log, "  theta = %.4f : each row (current, flux, H, B, fields) is at t = t_n + theta dt\n", th);
+	}
 	FILE *fcsv = mpi_fopen_out(FN_transient, "w");
 	if (fcsv == NULL) {
 		fprintf(fp_log, "*** cannot open %s\n", FN_transient);
@@ -507,7 +521,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 
 	double win = 0, wmag = 0, wed = 0, lam = 0, cur = 0;
 	for (int step = 1; !ierr && (step <= TransientSteps); step++) {
-		const double t = step * dt;
+		const double t = ((th < 1) ? ((step - 1 + th) * dts) : (step * dts));
 		cur = Curr * mt_wave(t);
 		const double fac = cur / Curr;
 		field_free();
@@ -563,7 +577,9 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				rbest = rnorm;
 				memcpy(abest, az, (size_t)n * sizeof(double));
 			}
-			else if (!JaHstep && ((rnorm > (10 * rbest)) || (ncycle >= MT_CYCLE)) && (nback < 30)) {
+			// B-H 曲線と混ぜたときは最初の BH_LS_ITER 回は手当てをしない : 膝をまたぐ Newton は途中で残差が 10 倍を越えてから
+			// 収束する (電流掃引と同じ反復)。早く入れると往復の検出から H の刻みの積分に切り替わり、掃引と B が 4e-4 T ずれた (実測)
+			else if (!JaHstep && !bhonly && (!bhon || (it > BH_LS_ITER)) && ((rnorm > (10 * rbest)) || (ncycle >= MT_CYCLE)) && (nback < 30)) {
 				memcpy(az, abest, (size_t)n * sizeof(double));
 				if (!JaSafeSlope) JaSafeSlope = 1;
 				else lrel /= 2;
@@ -571,11 +587,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				ncycle = 0;
 				continue;
 			}
-			if (tri2d) {
-				assemble_ja_tri_matrix(A);		// 積分点ごとのテンソル (スカラーの J-A の保磁力の近くは横を割線の ν)
-			}
-			else if (JaNu6 != NULL) assemble_nu6(A, JaNu6);
-			else assemble_nu(A, nucell);
+			assemble_ja_matrix(A, az, nucell);
 			int li;
 			if (nsigc > 0) {
 				const int64_t nnz = A->rowptr[n];
@@ -590,7 +602,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				ierr = 1;
 				break;
 			}
-			const double lam1 = (JaHstep ? line_search(&ctx, ja2d_resid, n, az, del, r, lsw, &lsw[n]) : 1);
+			const double lam1 = ((JaHstep || bhonly || (bhon && (it > BH_LS_ITER))) ? line_search(&ctx, ja2d_resid, n, az, del, r, lsw, &lsw[n]) : 1);
 			for (int i = 0; i < n; i++) az[i] += lam1 * lrel * del[i];
 		}
 		JaSafeSlope = 0;
@@ -623,9 +635,9 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				if (!fix[i]) ded += da[i] * w[i] / dt;
 			}
 		}
-		win += din * scale;
-		wmag += dmag * scale;
-		wed += ded * scale;
+		win += din * scale / th;
+		wmag += dmag * scale / th;
+		wed += ded * scale / th;
 		lam = lb / Curr * scale;
 
 		// 平均の H, B : ヒステリシス材料は J-A の状態 (符号つき)、それ以外の導電領域は
@@ -634,7 +646,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 		for (int e = 0; tri2d && (e < NTri); e++) {
 			// 三角形 : J-A の状態と導電領域の |B| は積分点ごと (1 次は重心の 1 点で厳密)
 			const material_t *mt = &Material[TriMat[e]];
-			if (!(mt->ja.on && (JaB != NULL)) && !(sig[e] > 0)) continue;
+			if (!(mt->ja.on && (JaB != NULL)) && !(sig[e] > 0) && (mt->nbh[0] <= 0)) continue;
 			for (int qp = 0; qp < tri_ja_nip(); qp++) {
 				int32_t tnd[TRI_NMAX];
 				double tgn[TRI_NMAX][2], v, tpos[2];
@@ -654,7 +666,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				}
 				const double bm = sqrt((gr[0] * gr[0]) + (gr[1] * gr[1]));
 				bsum += bm * v;
-				hsum += bm * v / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
+				hsum += (((mt->nbh[0] > 0) || mu_aniso(mt)) ? (bh_h_grad(mt, gr[0], gr[1]) * v) : (bm * v / (MU0 * mt->mu6[0] * temp_factor(mt, 1))));
 				vsum += v;
 			}
 		}
@@ -674,7 +686,7 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 					vsum += wg;
 				}
 			}
-			else if (sig[c] > 0) {
+			else if ((sig[c] > 0) || (mt->nbh[0] > 0)) {
 				double gr[3] = {0, 0, 0};
 				for (int l = 0; l < 8; l++) {
 					const double al = az[node_index(i + ((l >> 2) & 1), j + ((l >> 1) & 1), k + (l & 1))];
@@ -684,7 +696,9 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 				}
 				const double bm = sqrt((gr[0] * gr[0]) + (gr[1] * gr[1]) + (gr[2] * gr[2]));
 				bsum += bm * v;
-				hsum += bm * v / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
+				const int ax = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+				hsum += (((mt->nbh[0] > 0) || mu_aniso(mt)) ? (bh_h_grad(mt, gr[(ax + 1) % 3], gr[(ax + 2) % 3]) * v)
+				                          : (bm * v / (MU0 * mt->mu6[0] * temp_factor(mt, 1))));
 				vsum += v;
 			}
 		}
@@ -703,7 +717,12 @@ static int mag_transient(FILE *fp_log, crs_t *A, const double *b1, unsigned char
 			field_add_grad("B", az, 1);
 			ierr |= h5_add_field(t);
 		}
-		memcpy(aold, az, (size_t)n * sizeof(double));
+		// θ 法 : 刻みの終わりの Az は aold だけに入れる。az (次の刻みの反復の初期値) は中間の値のまま : J-A の履歴は中間の値の
+		// 列で進めているので、伸ばした値から始めると逆向きの磁化から始まって反転の近くで収束しなかった (CN の 94 刻み目、実測)
+		if (th < 1) {
+			for (int i = 0; i < n; i++) aold[i] += (az[i] - aold[i]) / th;
+		}
+		else memcpy(aold, az, (size_t)n * sizeof(double));
 	}
 
 	if (!ierr) {
@@ -852,6 +871,7 @@ static int solve_magnetostatic(FILE *fp_log)
 			double *del  = (double *)malloc(n * sizeof(double));
 			double *rhs2 = (double *)malloc(n * sizeof(double));
 			double *lsw = (double *)malloc(3 * (size_t)n * sizeof(double));	// 直線探索の作業配列と刻みの始めの Az
+			const int bhon = bh_present();		// B-H 曲線の材料が混ざっていれば更新の長さを直線探索で決める (mag_transient と同じ)
 			int nonconv = 0;		// 1 : 収束しない点があった (掃引は続け、終わりに戻り値を非 0 にする)
 			double *az0 = &lsw[2 * (size_t)n];
 			ja2d_ctx_t ctx = {n, rhs, fix, res, nucell, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0};
@@ -973,18 +993,14 @@ static int solve_magnetostatic(FILE *fp_log)
 						converged = 1;
 						break;
 					}
-					if (tri2d) {
-						assemble_ja_tri_matrix(&A);		// 積分点ごとのテンソル (スカラーの J-A の保磁力の近くは横を割線の ν)
-					}
-					else if (JaNu6 != NULL) assemble_nu6(&A, JaNu6);
-					else assemble_nu(&A, nucell);
+					assemble_ja_matrix(&A, az, nucell);
 					if (solver_cg(&A, rhs2, del, fix, Solver.maxiter, Solver.nout,
 							Solver.converg, NULL, "ja") < 0) {
 						fprintf(fp_log, "*** linear solver did not converge (sweep %d)\n", is + 1);
 						ierr = 1;
 						break;
 					}
-					const double lam1 = (JaHstep ? line_search(&ctx, ja2d_resid, n, az, del, rhs2, lsw, &lsw[n]) : 1);
+					const double lam1 = ((JaHstep || (bhon && (it > BH_LS_ITER))) ? line_search(&ctx, ja2d_resid, n, az, del, rhs2, lsw, &lsw[n]) : 1);
 					for (int i = 0; i < n; i++) {
 						az[i] += lam1 * NlRelax * del[i];
 					}
@@ -1038,6 +1054,7 @@ static int solve_magnetostatic(FILE *fp_log)
 				}
 				}
 				}
+				if (bhon) wmag += scale * bh_work_step(az0, az);
 				// 状態を確定させる (方向は最初に磁化したときだけ決める)
 				ja_commit(tri2d ? ((int64_t)NTri * (tri_ja_stride() / 8)) : ncell);
 				// 端子の仕事 Σ_k Ī_k ΔΛ_k (台形則)。Λ_k = b_k・A / I_ref (単位長あたり)
@@ -1212,8 +1229,12 @@ static int solve_magnetostatic(FILE *fp_log)
 			}
 		}
 		if (!converged) {
-			fprintf(fp_log, "*** warning : B-H Newton iteration did not converge "
-				"(%d iterations, residual = %.3e)\n", nlit - 1, rnorm);
+			// 許容が丸めの下限より小さいと、解けていても残差が下限で止まる (実測 : 許容 1e-10 に 1.3e-10)。答えに
+			// 効かない残差なら従来どおり警告だけにし、本当に解けていなければ誤った L を正常終了として返さない
+			const int bad = !(rnorm < 1e-6);
+			fprintf(fp_log, "*** %sB-H Newton iteration did not converge "
+				"(%d iterations, residual = %.3e)\n", (bad ? "" : "warning : "), nlit - 1, rnorm);
+			if (bad) ierr = 1;
 		}
 
 		// 収束した A から L を求める (ポートループは通さない)
@@ -1294,6 +1315,32 @@ static int solve_magnetostatic(FILE *fp_log)
 	crs_free(&A);
 
 	return ierr;
+}
+
+
+/*
+断面 2 次元の F の要素ごとの ν の状態 (nu[ncell * 3]) を ∇Az の基底のテンソル ten6[ncell * 6] にする。B_p = ∂A/∂q なので
+面内の 2 成分が入れ替わる (c_pp = ν_q、c_qq = ν_p)。線形の材料は mode 4 の係数 (非対角も含む) をそのまま使う
+*/
+static void bh_eff_ten_az(const double *nu, double *ten6)
+{
+	const int t = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+	const int p = (t + 1) % 3, q = (t + 2) % 3;
+	const int64_t n = elem_count();
+	for (int64_t c = 0; c < n; c++) {
+		elem_t el;
+		elem_get(c, &el);
+		double *t6 = &ten6[c * 6];
+		if (Material[el.mat].nbh[0] <= 0) {
+			material_coef_pub(el.mat, 4, t6);
+			continue;
+		}
+		const double *v = &nu[c * 3];
+		t6[p] = v[q];
+		t6[q] = v[p];
+		t6[t] = (v[p] + v[q]) / 2;		// 軸方向は一様なので効かない (mode 4 と同じ)
+		t6[3] = t6[4] = t6[5] = 0;
+	}
 }
 
 
@@ -1401,27 +1448,30 @@ static int solve_eddy(FILE *fp_log)
 	for (int m = 0; m < NMaterial; m++) {
 		if (Material[m].nbh[0] > 0) nlf = 1;
 	}
-	double *nucell = NULL, *bvr = NULL, *bvi = NULL;
+	const int nax = (nlf ? bh_axes(1) : 1);		// 3 : 要素ごとに軸ごとの ν (対角テンソル) を持つ
+	const int64_t nst = nelc * nax;
+	double *nucell = NULL, *nuten = NULL, *bvr = NULL, *bvi = NULL;
 	double *aay = NULL, *aaf = NULL, *aayp = NULL, *aafp = NULL, *aady = NULL, *aadf = NULL;
 	int aan = 0;			// 履歴の数
 	if (nlf) {
-		nucell = (double *)malloc((size_t)nelc * sizeof(double));
+		nucell = (double *)malloc((size_t)nst * sizeof(double));
+		if (nax == 3) nuten = (double *)malloc((size_t)nelc * 6 * sizeof(double));
 		bvr = (double *)malloc((size_t)nelc * 3 * sizeof(double));
 		bvi = (double *)malloc((size_t)nelc * 3 * sizeof(double));
 		for (int64_t c = 0; c < nelc; c++) {
 			elem_t el;
 			elem_get(c, &el);
 			const material_t *mt = &Material[el.mat];
-			nucell[c] = ((mt->nbh[0] > 0) ? bh_nu(mt, 0, 0)
-				: (1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1))));
+			if (mt->nbh[0] > 0) bh_eff_init(mt, nax, &nucell[c * nax]);
+			else for (int d = 0; d < nax; d++) nucell[(c * nax) + d] = 1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
 		}
 		// Anderson 加速の履歴 (ln ν の差分を最大 AAM 個)
-		aay  = (double *)malloc((size_t)nelc * sizeof(double));
-		aaf  = (double *)malloc((size_t)nelc * sizeof(double));
-		aayp = (double *)malloc((size_t)nelc * sizeof(double));
-		aafp = (double *)malloc((size_t)nelc * sizeof(double));
-		aady = (double *)malloc((size_t)nelc * AAM * sizeof(double));
-		aadf = (double *)malloc((size_t)nelc * AAM * sizeof(double));
+		aay  = (double *)malloc((size_t)nst * sizeof(double));
+		aaf  = (double *)malloc((size_t)nst * sizeof(double));
+		aayp = (double *)malloc((size_t)nst * sizeof(double));
+		aafp = (double *)malloc((size_t)nst * sizeof(double));
+		aady = (double *)malloc((size_t)nst * AAM * sizeof(double));
+		aadf = (double *)malloc((size_t)nst * AAM * sizeof(double));
 		fprintf(fp_log, "  nonlinear (B-H) : effective reluctivity at current amplitude "
 			"%.6e [A], maxiter = %d, tol = %.1e, relax = %.2f\n", Curr, NlMaxiter, NlTol, NlRelax);
 		fprintf(fp_log, "  %-6s %16s %16s %12s\n", "nl-it", "R(f) [ohm/m]", "L(f) [H/m]", "max dnu/nu");
@@ -1453,7 +1503,12 @@ static int solve_eddy(FILE *fp_log)
 	// (場の出力つき) 解いて Z を作る
 	int final = !nlf, nlconv = 0;
 	for (int nlit = 1; !ierr; nlit++) {
-	if (tri2d) assemble_nu_tri(&K, nlf ? nucell : NULL);	// ν = 1/(μ0 μr)
+	if (nax == 3) {
+		bh_eff_ten_az(nucell, nuten);
+		if (tri2d) assemble_nu_tri6(&K, nuten);
+		else       assemble_nu6(&K, nuten);
+	}
+	else if (tri2d) assemble_nu_tri(&K, nlf ? nucell : NULL);	// ν = 1/(μ0 μr)
 	else if (nlf) assemble_nu(&K, nucell);
 	else       assemble(&K, 4);			// ν を ∇Az の基底で使う
 
@@ -1569,25 +1624,20 @@ static int solve_eddy(FILE *fp_log)
 		elem_t el;
 		elem_get(c, &el);
 		const material_t *mt = &Material[el.mat];
-		aay[c] = log(nucell[c]);
 		if (mt->nbh[0] <= 0) {
-			aaf[c] = 0;
+			for (int64_t s = c * nax; s < (c + 1) * nax; s++) {
+				aay[s] = log(nucell[s]);
+				aaf[s] = 0;
+			}
 			continue;
 		}
-		double b2 = 0;
-		for (int d = 0; d < 3; d++) {
-			b2 += (bvr[(c * 3) + d] * bvr[(c * 3) + d]) + (bvi[(c * 3) + d] * bvi[(c * 3) + d]);
-		}
-		const double hm = nucell[c] * sqrt(b2);
-		const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, 0, hm)) : bh_nu(mt, 0, 0));
-		const double dn = fabs(nun - nucell[c]) / nun;
+		const double dn = bh_eff_update(mt, nax, &bvr[c * 3], &bvi[c * 3], &nucell[c * nax], &aay[c * nax], &aaf[c * nax]);
 		if (dn > dmax) dmax = dn;
-		aaf[c] = log(nun) - aay[c];		// 固定点写像の残差 (ln ν で)
 	}
 	// Anderson 加速 (深さ AAM)。ln ν を変数にする (ν は桁で動き、正でなければならない)。
 	// 線形収束の固定点反復 (2 次元の格子で 77 回、実測) を数回に縮める
-	anderson_step(nelc, aay, aaf, aayp, aafp, aady, aadf, AAM, &aan, NlRelax);
-	for (int64_t c = 0; c < nelc; c++) nucell[c] = exp(aay[c]);
+	anderson_step(nst, aay, aaf, aayp, aafp, aady, aadf, AAM, &aan, NlRelax);
+	for (int64_t c = 0; c < nst; c++) nucell[c] = exp(aay[c]);
 	{
 		// Z = 1 / Y (単一ポート) を反復の経過としてログに出す
 		const double y2 = (yr[0] * yr[0]) + (yi[0] * yi[0]);
@@ -1607,7 +1657,7 @@ static int solve_eddy(FILE *fp_log)
 	if (nlf && nlconv && !ierr) {
 		fprintf(fp_log, "  nonlinear (B-H) : converged\n");
 	}
-	free(nucell); free(bvr); free(bvi);
+	free(nucell); free(nuten); free(bvr); free(bvi);
 	free(aay); free(aaf); free(aayp); free(aafp); free(aady); free(aadf);
 
 	// Z_loop = inv(Y)
@@ -2189,13 +2239,13 @@ int solve(FILE *fp_log)
 
 
 /*
-交流の発熱 (thermal + analysis = F、断面 2 次元の 1 次三角形)。
+交流の発熱 (thermal + analysis = F、断面 2 次元の三角形、1〜7 次)。
 
 要素ごとの σ (sigelem[NTri]、熱連成の σ(T)) で F を単一ポートで解き、電流が cur [A]
 (波高値) になるよう縮尺した場の時間平均の損失 (単位長あたり) を節点荷重 f にする:
 	p(x) = ½ σ |V' - jω Az(x)|²,   f_i = ∫ p N_i dA
-V' は導体 1 で s (縮尺)、基準導体 0 で 0。被積分関数は λ の 3 次なので Duffy の 9 点で
-厳密。系の行から Σ_i f_i = ½ Re(V' I*) = ½ |I|² R(f) が厳密に出る (aᴴ(K + jωM)a = V' aᴴb
+V' は導体 1 で s (縮尺)、基準導体 0 で 0。1 次の被積分関数は λ の 3 次なので Duffy の 9 点で
+厳密、高次は質量行列と同じ積分点 (Σ N_i = 1 なので総和の恒等式は積分則に依らない)。系の行から Σ_i f_i = ½ Re(V' I*) = ½ |I|² R(f) が厳密に出る (aᴴ(K + jωM)a = V' aᴴb
 の実部と虚部。損失を組み立てと同じ質量行列の上で積分するのでそのまま成り立つ)。
 *zr, *zi = Z = R + jX [Ω/m]。
 */
@@ -2225,21 +2275,24 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 		if (Material[m].nbh[0] > 0) nlf = 1;
 	}
 	const int64_t nelc = num_cell();
+	const int nax = (nlf ? bh_axes(1) : 1);		// solve_eddy と同じ : 3 なら軸ごとの ν
+	const int64_t nst = nelc * nax;
 	if (nlf && (H2Nu == NULL)) {
-		H2Nu  = (double *)malloc((size_t)nelc * sizeof(double));
-		H2Aay = (double *)malloc((size_t)nelc * sizeof(double));
-		H2Aaf = (double *)malloc((size_t)nelc * sizeof(double));
-		H2Aayp = (double *)malloc((size_t)nelc * sizeof(double));
-		H2Aafp = (double *)malloc((size_t)nelc * sizeof(double));
-		H2Aady = (double *)malloc((size_t)nelc * AAM * sizeof(double));
-		H2Aadf = (double *)malloc((size_t)nelc * AAM * sizeof(double));
+		H2Nu  = (double *)malloc((size_t)nst * sizeof(double));
+		H2Aay = (double *)malloc((size_t)nst * sizeof(double));
+		H2Aaf = (double *)malloc((size_t)nst * sizeof(double));
+		H2Aayp = (double *)malloc((size_t)nst * sizeof(double));
+		H2Aafp = (double *)malloc((size_t)nst * sizeof(double));
+		H2Aady = (double *)malloc((size_t)nst * AAM * sizeof(double));
+		H2Aadf = (double *)malloc((size_t)nst * AAM * sizeof(double));
 		H2Bvr = (double *)malloc((size_t)nelc * 3 * sizeof(double));
 		H2Bvi = (double *)malloc((size_t)nelc * 3 * sizeof(double));
 		for (int64_t c = 0; c < nelc; c++) {
 			elem_t el;
 			elem_get(c, &el);
 			const material_t *mt = &Material[el.mat];
-			H2Nu[c] = ((mt->nbh[0] > 0) ? bh_nu(mt, 0, 0) : (1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1))));
+			if (mt->nbh[0] > 0) bh_eff_init(mt, nax, &H2Nu[c * nax]);
+			else for (int d = 0; d < nax; d++) H2Nu[(c * nax) + d] = 1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
 		}
 		H2NlTotal = 0;
 		fprintf(fp_log, "  nonlinear (B-H) : effective reluctivity per element, solved to convergence in every thermal "
@@ -2262,6 +2315,17 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 	for (int e = 0; e < NTri; e++) {
 		if (TriCond[e] != 1) continue;
 		const double sg = sigelem[e];
+		if (TetOrder >= 2) {
+			// 高次の三角形 : 質量行列と同じ積分点 (I_V と損失も同じ点なので Σf = ½ Re(V' I*) が厳密のまま)
+			for (int q = 0; q < tri_ja_nip(); q++) {
+				int32_t nh[TRI_NMAX];
+				double nv[TRI_NMAX], gh[TRI_NMAX][2], w;
+				const int nen = tri_sip(e, q, nh, nv, gh, &w);
+				for (int l = 0; l < nen; l++) br[nh[l]] += sg * w * nv[l];
+				if (nen > 0) s1 += sg * w;
+			}
+			continue;
+		}
 		for (int l = 0; l < 3; l++) br[Tri[(e * 3) + l]] += sg * TriArea[e] / 3;
 		s1 += sg * TriArea[e];
 	}
@@ -2270,7 +2334,13 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 	int aan = 0;		// Anderson の履歴は σ(T) が変わるたびに捨てる
 	double sr = 0, si = 0, ivr = 0, ivi = 0, den = 0;
 	for (int nlit = 1; !ierr; nlit++) {
-	assemble_nu_tri(&K, (nlf ? H2Nu : NULL));
+	if (nax == 3) {
+		double *nuten = (double *)malloc((size_t)nelc * 6 * sizeof(double));
+		bh_eff_ten_az(H2Nu, nuten);
+		assemble_nu_tri6(&K, nuten);
+		free(nuten);
+	}
+	else assemble_nu_tri(&K, (nlf ? H2Nu : NULL));
 	for (int i = 0; i < n; i++) ar[i] = ai[i] = 0;
 	if (solver_cocg(&K, &M, omega, br, bi, ar, ai, fix,
 		Solver.maxiter, Solver.nout, Solver.converg, NULL, label) < 0) {
@@ -2280,7 +2350,10 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 
 	// I_V = S_1 - jω ∫_1 σ Az dA  (V' = 1)
 	double qr = 0, qi = 0;
-	for (int e = 0; e < NTri; e++) {
+	if (TetOrder >= 2) {
+		for (int i = 0; i < n; i++) { qr += br[i] * ar[i]; qi += br[i] * ai[i]; }		// b_i = ∫_1 σ N_i dA
+	}
+	for (int e = 0; (TetOrder < 2) && (e < NTri); e++) {
 		if (TriCond[e] != 1) continue;
 		const double w = sigelem[e] * TriArea[e] / 3;
 		for (int l = 0; l < 3; l++) {
@@ -2313,20 +2386,15 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 		elem_t el;
 		elem_get(c, &el);
 		const material_t *mt = &Material[el.mat];
-		H2Aay[c] = log(H2Nu[c]);
 		if (mt->nbh[0] <= 0) {
-			H2Aaf[c] = 0;
+			for (int64_t s = c * nax; s < (c + 1) * nax; s++) {
+				H2Aay[s] = log(H2Nu[s]);
+				H2Aaf[s] = 0;
+			}
 			continue;
 		}
-		double b2 = 0;
-		for (int d = 0; d < 3; d++) {
-			b2 += (H2Bvr[(c * 3) + d] * H2Bvr[(c * 3) + d]) + (H2Bvi[(c * 3) + d] * H2Bvi[(c * 3) + d]);
-		}
-		const double hm = H2Nu[c] * sqrt(b2);
-		const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, 0, hm)) : bh_nu(mt, 0, 0));
-		const double dn = fabs(nun - H2Nu[c]) / nun;
+		const double dn = bh_eff_update(mt, nax, &H2Bvr[c * 3], &H2Bvi[c * 3], &H2Nu[c * nax], &H2Aay[c * nax], &H2Aaf[c * nax]);
 		if (dn > dmax) dmax = dn;
-		H2Aaf[c] = log(nun) - H2Aay[c];
 	}
 	H2NlTotal++;
 	if (dmax < NlTol) break;
@@ -2336,8 +2404,8 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 		ierr = 1;
 		break;
 	}
-	anderson_step(nelc, H2Aay, H2Aaf, H2Aayp, H2Aafp, H2Aady, H2Aadf, AAM, &aan, NlRelax);
-	for (int64_t c = 0; c < nelc; c++) H2Nu[c] = exp(H2Aay[c]);
+	anderson_step(nst, H2Aay, H2Aaf, H2Aayp, H2Aafp, H2Aady, H2Aadf, AAM, &aan, NlRelax);
+	for (int64_t c = 0; c < nst; c++) H2Nu[c] = exp(H2Aay[c]);
 	}
 	if (!ierr && nlf) {
 		fprintf(fp_log, "  thermal iteration %d : effective reluctivity converged (%d B-H iterations so far)\n",
@@ -2356,6 +2424,18 @@ int eddy2d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 			if ((TriCond[e] < 0) || (sg <= 0)) continue;
 			const int32_t *nd = &Tri[e * 3];
 			const double vr = ((TriCond[e] == 1) ? sr : 0), vi = ((TriCond[e] == 1) ? si : 0);
+			if (TetOrder >= 2) {
+				for (int q = 0; q < tri_ja_nip(); q++) {
+					int32_t nh[TRI_NMAX];
+					double nv[TRI_NMAX], gh[TRI_NMAX][2], w, a8 = 0, b8 = 0;
+					const int nen = tri_sip(e, q, nh, nv, gh, &w);
+					for (int l = 0; l < nen; l++) { a8 += nv[l] * ar[nh[l]]; b8 += nv[l] * ai[nh[l]]; }
+					const double jr = vr + (omega * b8), ji = vi - (omega * a8);
+					const double pq = 0.5 * sg * ((jr * jr) + (ji * ji)) * w;
+					for (int l = 0; l < nen; l++) f[nh[l]] += pq * nv[l];
+				}
+				continue;
+			}
 			for (int a = 0; a < 3; a++) {
 			for (int b = 0; b < 3; b++) {
 				const double u = gp[a], v = gp[b];

@@ -83,6 +83,10 @@ static void ja_alloc(int hysteresis, int64_t ncell)
 		JaDn = (double *)malloc(njasz * 3);
 		memset(JaD,  0, njasz * 3);		// 0 : 方向未確定 (未磁化)
 		memset(JaDn, 0, njasz * 3);
+		if (JaVector || (ja_transverse() && !MeshMode)) {
+			// ベクトル J-A と、B-H 曲線を混ぜたスカラーの J-A (構造格子) は固定点の行列がテンソル
+			JaNu6 = (double *)calloc((size_t)ncell * 6, sizeof(double));
+		}
 		if (JaVector) {
 			JaVB  = (double *)calloc((size_t)ncell * 16, sizeof(double));
 			JaVH  = (double *)calloc((size_t)ncell * 16, sizeof(double));
@@ -90,7 +94,6 @@ static void ja_alloc(int hysteresis, int64_t ncell)
 			JaVBn = (double *)calloc((size_t)ncell * 16, sizeof(double));
 			JaVHn = (double *)calloc((size_t)ncell * 16, sizeof(double));
 			JaVMn = (double *)calloc((size_t)ncell * 16, sizeof(double));
-			JaNu6 = (double *)calloc((size_t)ncell * 6, sizeof(double));
 		}
 	}
 
@@ -286,7 +289,7 @@ static int setup_unstruct(void)
 	}
 	// 高次の六面体 (27 / 64 / 125 / 216 節点、完全 Lagrange) だけの格子の A は部分辺の Nedelec 要素 (eddy3d_pr.c の六面体)。
 	// 四面体の 3 次以上と同じ範囲 (周波数領域・過渡解析・交流の発熱、B-H 曲線、過渡解析の J-A、周波数領域のゲージ固定・直接解法・
-	// 場の出力)。E・serendipity・混在は弾く
+	// 場の出力)。serendipity は ho_raise が 27 節点に上げてある
 	else if ((TetOrder >= 2) && (NHex > 0) && ((NTet + NPrism + NPyr) == 0) && (HexNen != 20)
 		&& (Analysis & (ANALYSIS_A | ANALYSIS_E))) {
 		int ja = 0, nl = 0;
@@ -342,10 +345,10 @@ static int setup_unstruct(void)
 		}
 	}
 	else if ((TetOrder >= 2) && (Analysis & (ANALYSIS_E | ANALYSIS_A))) {
-		// "need a first-order mesh" は rlc_check.sh が理由として grep する (3 次 / 4 次 / 2 次の六面体)
+		// serendipity (20 / 15 節点) は ho_raise が完全形に上げるので、ここに来るのはピラミッドのある高次の格子だけ
 		printf("%s\n", "*** analysis E / A (edge elements) need a first-order mesh "
-			"(or, for a high order, tetrahedra / full Lagrange hexahedra / prisms of one order, mixed kinds allowed: "
-			"not 20-node / 15-node serendipity elements or pyramids)");
+			"(or, for a high order, tetrahedra / full Lagrange hexahedra / prisms of one order, mixed kinds allowed, "
+			"no pyramids)");
 		return 1;
 	}
 	// 10 節点の四面体も組み立てで積分点の det J の符号が揃わない要素を飛ばす (tet10_element が 1 を

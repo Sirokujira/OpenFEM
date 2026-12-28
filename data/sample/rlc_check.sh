@@ -511,7 +511,7 @@ th_reject() {	# th_reject <ラベル> <ofe> <理由の文字列>
 }
 echo "[mesh order] inputs the solver must reject"
 # 辺要素 (E / A) は四面体ならどの次数でも解ける ([A order 2] / [A order 3+])。高次の六面体・角柱 ([A hex order 2+] /
-# [A prism order 2+]) とその混在 ([A mixed order 2+]) も。serendipity の六面体の E は弾く (h3x_e)
+# [A prism order 2+]) とその混在 ([A mixed order 2+]) も。serendipity の格子は完全形に上げて解く
 # 次数の混在 (四面体を 1 個だけ 1 次に落とす)
 awk '/^[0-9]+ 11 2 / && !done { print $1, 4, 2, $4, $5, $6, $7, $8, $9; done = 1; next } { print }' \
     "$SRC/box_p2.msh" > "$WORK/mixed.msh"
@@ -1165,13 +1165,17 @@ res=$(awk -v a="$bar_pyr_a_1e2" -v b="$bar_pyr_b_1e2" -v c="$bar_pyr_a_1e5" -v d
 	printf "%s (100 Hz L %.2e -> %.2e, 100 kHz R %.2e -> %.2e, L %.2e -> %.2e)", ok ? "OK" : "NG", A[2], B[2], C[1], D[1], C[2], D[2] }')
 echo "  A on the hex-pyramid-tet bar converges (h -> h/2) : $res"
 case "$res" in NG*) status=1 ;; esac
-grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^mesh/{print "mesh = bar_pyr_a.msh"; next} /^frequency/{next} /^analysis/{print "bh = 2 100 0.5"; print "transient = 1e-6 4"} {print}' > "$WORK/pyrnl.ofe"
-mesh_reject "pyramids with a bh material in the time domain" pyrnl.ofe
-grep -q "needs tetrahedra for the nonlinear material" "$WORK/ofe.log" || { echo "  *** it was rejected for a different reason than: needs tetrahedra for the nonlinear material" >&2; status=1; }
-# (完全 Lagrange の 27 節点の六面体の E は eddy3d_pr.c の自己検証で解く ([A order 3+] の (h))。serendipity の 20 節点は弾く)
-sed -e 's/^analysis = .*/analysis = E/' -e 's/^material = .*/material = 1.0 1e6/' -e 's/box_hex2.msh/box_hex2s.msh/' \
-    "$SRC/box_hex2.ofe" > "$WORK/h2edge.ofe"
-mesh_reject "analysis E on an order-2 (20-node serendipity) hex mesh" h2edge.ofe
+# serendipity (20 / 15 節点) の格子は 27 / 18 節点に上げてから eddy3d_pr.c の自己検証で解く (gmsh が書いた serendipity の格子)
+cp "$SRC/box_hex2s.msh" "$SRC/box_prism2s.msh" "$WORK/"
+for m in box_hex2s box_prism2s; do
+	sed -e 's/^analysis = .*/analysis = E/' -e 's/^material = .*/material = 1.0 1e6/' -e "s/box_hex2.msh/$m.msh/" "$SRC/box_hex2.ofe" > "$WORK/h2edge.ofe"
+	(cd "$WORK" && "$OFE" -n 2 h2edge.ofe > /dev/null 2>&1)
+	if [ "$(grep -c 'iterations passed' "$WORK/ofe.log")" = 2 ] && grep -q "order-2 edge self test : passed" "$WORK/ofe.log" && grep -q "raised to order 2" "$WORK/ofe.log"; then
+		echo "  edge self test on a serendipity mesh ($m, raised to 27 / 18 nodes) : passed -> OK"
+	else
+		echo "  edge self test on a serendipity mesh ($m) -> NG" >&2; status=1
+	fi
+done
 
 # ---- 辺要素 : 種別の混在した格子 ----
 #
@@ -2471,6 +2475,16 @@ nf_2d() {	# nf_2d <dir> <F|M> <current> <xdiv> <ydiv-per-region>
 }
 nf_2d nf2F02 F 0.2 8 20; nf_2d nf2M02 M 0.2 8 20
 compare "2-D, 0.2 A (initial permeability) : F(100 Hz) == M [H/m]" "$(nf_val nf2F02 Lf)" "$(nf_val nf2M02 Ldc)" 1e-5
+#       解けていない Newton (反復 2 回で打ち切り、残差 1.6e+1) は正常終了にしない。丸めの下限で止まった nf2M02 (残差 1.3e-10、
+#       許容 1e-10) は警告だけで解として使う
+sed 's/^nlsolver.*/nlsolver = 2 1e-10 1.0/' "$WORK/nf2M02/x.ofe" > "$WORK/nf2M_stop.ofe"
+if (cd "$WORK" && "$OFE" -n 2 nf2M_stop.ofe > /dev/null 2>&1); then
+	echo "  M + bh, Newton stopped after 2 iterations : not reported as an error -> NG"; status=1
+elif grep -q "B-H Newton iteration did not converge" "$WORK/ofe.log"; then
+	echo "  M + bh, Newton stopped after 2 iterations : error -> OK"
+else
+	echo "  M + bh, Newton stopped after 2 iterations : failed for a different reason -> NG"; status=1
+fi
 nf_2d nf2F5 F 5 8 20; nf_2d nf2M5 M 5 8 20
 nf_2d nf2F5h F 5 16 40; nf_2d nf2M5h M 5 16 40
 res=$(awk -v a="$(nf_val nf2F5 Lf)" -v b="$(nf_val nf2M5 Ldc)" -v c="$(nf_val nf2F5h Lf)" -v d="$(nf_val nf2M5h Ldc)" 'BEGIN {
@@ -2494,7 +2508,6 @@ nf_reject() {	# nf_reject <ラベル> <awk の置換> <理由>
 	fi
 }
 nf_reject "nonlinear F with two ports" '/^conductor = 1/{print; print "conductor = 2 1 0.4e-3 0.6e-3 0.12e-3 0.18e-3 0 1e-4"; print "conductorsigma = 2 5.8e7"; next} {print}' "exactly one port"
-nf_reject "nonlinear F with per-axis B-H curves" '/^bh = 2 100 /{print "bh = 2 x 100 0.5"; print "bh = 2 y 100 0.5"; print "bh = 2 z 100 0.5"; next} /^bh/{next} {print}' "isotropic bh curves only"
 
 # 鉄損 (Bertotti の損失分離)。板間を積層鉄心で埋めた平行平板線路で、
 # 磁束密度が厳密に 1 次元 (B = mu0 I/W) なので閉形式と機械精度で一致する
@@ -2950,7 +2963,6 @@ na_reject() {	# na_reject <ラベル> <awk の置換> <理由>
 		echo "  *** it was rejected for a different reason than: $3" >&2; status=1
 	fi
 }
-na_reject "nonlinear A with per-axis B-H curves" '/^bh = 3 100 /{print "bh = 3 x 100 0.5"; print "bh = 3 y 100 0.5"; print "bh = 3 z 100 0.5"; next} /^bh/{next} {print}' "isotropic bh curves only"
 
 # ---- 電気-熱連成 (thermal) ----
 #
@@ -4589,9 +4601,6 @@ awk '/^\$Elements/ { e = 1; print; next } /^\$EndElements/ { e = 0 }
 sed -e "s/box_hex2.msh/h3x_t6.msh/" "$SRC/box_hex2.ofe" > "$WORK/h3x_t6.ofe"
 mesh_reject "prism40 with a 6-node electrode triangle" h3x_t6.ofe
 (cd "$WORK" && "$OFE" -n 2 h3x_t6.ofe 2>&1 | grep -q "not a 10-node triangle") || { echo "  *** rejected for a different reason" >&2; status=1; }
-sed -e "s/box_hex2.msh/box_hex2s.msh/" -e "s/^analysis.*/analysis = E/" "$SRC/box_hex2.ofe" > "$WORK/h3x_e.ofe"
-mesh_reject "analysis E on a 20-node serendipity hex mesh (hexa64 and other full Lagrange hexahedra are solved by [A order 3+] (h))" h3x_e.ofe
-(cd "$WORK" && "$OFE" -n 2 h3x_e.ofe 2>&1 | grep -q "need a first-order mesh") || { echo "  *** rejected for a different reason" >&2; status=1; }
 
 # ---- 4 次の六面体 (125 節点、gmsh の hexa125) と角柱 (75 節点、prism75) ----
 #
@@ -5325,20 +5334,84 @@ compare "2-D AC heating, adiabatic transient (CN) : T_mean(t) - T_0 == I^2 R t /
 	"$(awk -v t="$(f2_tm)" 'BEGIN { printf "%.12e", t - 20 }')" \
 	"$(awk -v r="$(th_r)" 'BEGIN { printf "%.12e", 0.5 * 4.5 * 4.5 * r * 0.2 / (3.4e6 * 2 * 1e-3 * 0.05e-3) }')" 1e-9
 th_balance "2-D AC heating, adiabatic transient (CN)"
+# (8) 高次の三角形 : 熱の剛性・質量・露出辺を F と同じ積分点・同じ形状関数で組む (tri_sip / tri_edge_point)
+#     (a) 2 次 / 3 次 / 5 次 : 等温の板の閉形式 (R の差 1.8e-7 は板の中の温度差で、次数に依らない) と電力の恒等式、過渡 (断熱) の閉形式
+#     (b) 板を円弧 (内半径 0.2 mm、中心角 2 rad) に曲げた 2 次の格子 : 断面積・周の長さが弧の閉形式になる
+#         (R の実測 9e-7、同じ曲げの 1 次の格子は弦になるので 4.4e-4)。中間節点を直線に落とす誤りと辺の |dx/ds| の検査
+#     (c) 10 MHz (表皮効果) の R が次数で収束する : 2 次と 3 次の差は 1 次と 2 次の差の半分以下
+cp "$SRC/plate2d_p3.msh" "$SRC/plate2d_p5.msh" "$WORK/"
+for m in plate2d_p2 plate2d_p3 plate2d_p5; do
+	sed "s/^mesh = .*/mesh = $m.msh/" "$SRC/thermal_f2d.ofe" > "$WORK/f2h.ofe"
+	th_run f2h.ofe
+	compare "2-D AC heating, $m, isothermal plates : T_mean - T_a [K]" "$(awk -v t="$(f2_tm)" 'BEGIN { printf "%.12e", t - 20 }')" "$dtex" 1e-5
+	compare "2-D AC heating, $m : R(f) = 2 rho(T) / (W t) [ohm/m]" "$(th_r)" "$rex" 3e-7
+	sed "s/^mesh = .*/mesh = $m.msh/" "$WORK/f2_10m.ofe" > "$WORK/f2h_10m.ofe"
+	th_run f2h_10m.ofe; r10h="${r10h:-} $(th_r)"
+	th_energy "2-D AC heating, $m, 10 MHz"
+done
+res=$(echo "$r10 $r10h" | awk '{ a = $1 / $4 - 1; b = $2 / $4 - 1; c = $3 / $4 - 1; if (a < 0) a = -a; if (b < 0) b = -b; if (c < 0) c = -c
+	printf "%s (vs order 5 : order 1 %.1e, order 2 %.1e, order 3 %.1e)", ((b < 0.6 * a) && (c < 0.1 * b)) ? "OK" : "NG", a, b, c }')
+echo "  2-D AC heating, 10 MHz : R(f) converges with the element order : $res"
+case "$res" in NG*) status=1 ;; esac
+sed -e "s/^mesh = .*/mesh = plate2d_p3.msh/" "$WORK/f2_ad.ofe" > "$WORK/f2h_ad.ofe"
+th_run f2h_ad.ofe
+compare "2-D AC heating, order 3, adiabatic transient (CN) : T_mean(t) - T_0 [K]" \
+	"$(awk -v t="$(f2_tm)" 'BEGIN { printf "%.12e", t - 20 }')" \
+	"$(awk -v r="$(th_r)" 'BEGIN { printf "%.12e", 0.5 * 4.5 * 4.5 * r * 0.2 / (3.4e6 * 2 * 1e-3 * 0.05e-3) }')" 1e-8
+th_balance "2-D AC heating, order 3, adiabatic transient (CN)"
+for c in f2_sink f2_rad f2_kd; do
+	sed "s/^mesh = .*/mesh = plate2d_p3.msh/" "$WORK/$c.ofe" > "$WORK/f2h.ofe"
+	th_run f2h.ofe
+	th_energy "2-D AC heating, order 3, $c"
+	[ $c = f2_kd ] && compare "2-D AC heating, order 3, conduction across the gap : T_max - T_sink [K]" \
+		"$(awk -v t="$(th_t)" 'BEGIN { printf "%.12e", t - 20 }')" "$1" 1e-5
+done
+awk 'BEGIN { th = 2.0; W = 1e-3 } /^\$Nodes/ { f = 1; print; next } /^\$EndNodes/ { f = 0 }
+	f && (NF == 4) { a = th * $3 / W; r = 0.25e-3 + $4; printf "%s %s %.17g %.17g\n", $1, $2, r * cos(a), r * sin(a); next } { print }' "$SRC/plate2d_p2.msh" > "$WORK/f2_arc.msh"
+sed -e "s/^mesh = .*/mesh = f2_arc.msh/" -e "s/^convection.*/convection = 500 20/" -e "s/^thermal.*/thermal = 4.5 20 1e-9/" "$SRC/thermal_f2d.ofe" > "$WORK/f2h_arc.ofe"
+th_run f2h_arc.ofe
+set -- $(awk 'BEGIN { I = 4.5; s0 = 5.8e7; a = 3.9e-3; h = 500; r0 = 0.2e-3; t = 0.05e-3; d = 0.2e-3; th = 2.0
+	for (k = 0; k < 2; k++) { r = r0 + k * (t + d); A = th / 2 * ((r + t) ^ 2 - r ^ 2); P = th * (2 * r + t) + 2 * t
+		c = 0.5 * I * I / s0 / (A * h * P); dT = c / (1 - a * c); R += (1 + a * dT) / (s0 * A); T += A * dT; S += A }
+	printf "%.12e %.12e", R, T / S }')
+compare "2-D AC heating, plates bent to arcs (order 2) : R [ohm/m]" "$(th_r)" "$1" 5e-6
+compare "2-D AC heating, plates bent to arcs (order 2) : T_mean - T_a [K]" "$(awk -v t="$(f2_tm)" 'BEGIN { printf "%.12e", t - 20 }')" "$2" 5e-5
+# (5b) 相互放射 (radiationexchange、断面 2 次元の形態係数は交差糸法の閉形式)。温度が一様になる大きな k で閉形式と比べる
+#   ・黒体の平行板 : 向き合う面の F = (√(W² + d²) − d) / W。Σ A F∞ / Σ A と T が閉形式に一致
+#   ・灰色の同心の環 (2 次の三角形、閉じた隙間) : 内側の環の発熱は隙間の放射だけで逃げるので
+#     P1 = 2πr1 σ(T1⁴ − T2⁴) / (1/ε + (r1/r2)(1/ε − 1))。凹の面が自分を見る分 (F_ii) と曲がった面の見え隠れが要る
+#   ・ε(T) : 温度が一様なら ε = ε(T_mean) の定数の ε と一致し、表と T を含む式も一致する
+rx_sum() { awk '/sum A F_inf \/ sum A/ { print $NF; exit }' "$WORK/ofe.log"; }
+f2_rx() {	# f2_rx <輻射の行 (| 区切り)> <出力>
+	awk -v r="$1" '/^#/ { next } /^convection/ { n = split(r, q, "|"); for (i = 1; i <= n; i++) print q[i]; next } /^conductortempco/ { print "conductortempco = " $3 " 0"; next }
+		/^kthermal/ { print "kthermal = 3 1e4"; next } /^thermal/ { print "thermal = 20 100 1e-8"; next } { print }' "$SRC/thermal_f2d.ofe" > "$WORK/$2"
+}
+f2_rx "radiation = 1.0 20|radiationexchange = 1" f2r1.ofe
+th_run f2r1.ofe
+set -- $(awk 'BEGIN { W = 1e-3; t = 0.05e-3; d = 0.2e-3; I = 20; F = (sqrt(W * W + d * d) - d) / W; A = 2 * (W + t) - W * F; P = 0.5 * I * I / 5.8e7 / (W * t)
+	printf "%.12e %.10e", A / (2 * (W + t)), (P / A / 5.670374419e-8 + 293.15 ^ 4) ^ 0.25 - 273.15 }')
+compare "2-D radiation exchange, black plates : sum A F_inf / sum A == crossed strings [-]" "$(rx_sum)" "$1" 1e-10
+compare "2-D radiation exchange, black plates : T_mean == closed form [degC]" "$(f2_tm)" "$2" 1e-5
+f2_rx "radiation = 0.5 20|radiationtemptable = 0 1 1000 1.8|radiationexchange = 1" f2r2.ofe
+th_run f2r2.ofe; ttab=$(f2_tm)
+f2_rx "radiation = 0.5 20|radiationexpr = 1 + 0.0008 * T|radiationexchange = 1" f2r3.ofe
+th_run f2r3.ofe
+compare "2-D radiation exchange, e(T) : expression == table, T_mean [degC]" "$(f2_tm)" "$ttab" 1e-7
+f2_rx "radiation = $(awk -v t="$ttab" 'BEGIN { printf "%.10f", 0.5 * (1 + 0.0008 * t) }') 20|radiationexchange = 1" f2r4.ofe
+th_run f2r4.ofe
+compare "2-D radiation exchange, e(T) == constant e(T_mean) on isothermal plates : T_mean [degC]" "$(f2_tm)" "$ttab" 1e-6
+awk 'BEGIN { th = 2 * 3.14159265358979 - 1e-5; W = 1e-3 } /^\$Nodes/ { f = 1; print; next } /^\$EndNodes/ { f = 0 }
+	f && (NF == 4) { a = th * $3 / W; r = 0.25e-3 + $4; printf "%s %s %.17g %.17g\n", $1, $2, r * cos(a), r * sin(a); next } { print }' "$SRC/plate2d_p2.msh" > "$WORK/f2_ring.msh"
+f2_rx "convection = 1e4 20|convectionexpr = step(sqrt(y * y + z * z) - 0.47e-3)|radiation = 0.6 20|radiationexpr = step(0.47e-3 - sqrt(y * y + z * z))|radiationexchange = 1" f2r5.ofe
+sed -e "s/^mesh = .*/mesh = f2_ring.msh/" -e "s/^thermal = .*/thermal = 10 100 1e-7/" "$WORK/f2r5.ofe" > "$WORK/f2r6.ofe"
+th_run f2r6.ofe
+set -- $(awk 'BEGIN { pi = 3.14159265358979; I = 10; r1 = 0.25e-3; r2 = 0.45e-3; r3 = 0.5e-3; e = 0.6; P1 = 0.5 * I * I / 5.8e7 / (pi * (r1 ^ 2 - 0.2e-3 ^ 2)); P2 = 0.5 * I * I / 5.8e7 / (pi * (r3 ^ 2 - r2 ^ 2))
+	T2 = 20 + (P1 + P2) / (1e4 * 2 * pi * r3); printf "%.8f", (P1 * (1 / e + r1 / r2 * (1 / e - 1)) / (2 * pi * r1 * 5.670374419e-8) + (T2 + 273.15) ^ 4) ^ 0.25 - 273.15 }')
+compare "2-D radiation exchange, gray concentric rings (order 2) : T of the inner ring [degC]" "$(th_t)" "$1" 3e-4
 # (6) 弾くべき入力
-awk '/^mesh/{print "mesh = plate2d_p2.msh"; next} {print}' "$SRC/thermal_f2d.ofe" > "$WORK/f2x_p2.ofe"
-mesh_reject "AC heating (F) on 6-node triangles" f2x_p2.ofe
-if ! grep -q "needs a 2-D cross-section mesh of 3-node triangles" "$WORK/ofe.log"; then
-	echo "  *** it was rejected for a different reason than the element order" >&2; status=1
-fi
-awk '/^convection/{print; print "radiation = 0.8 20"; print "radiationexchange = 1"; next} {print}' "$SRC/thermal_f2d.ofe" > "$WORK/f2x_rx.ofe"
-mesh_reject "radiationexchange on a 2-D cross-section" f2x_rx.ofe
-if ! grep -q "not implemented on a 2-D cross-section" "$WORK/ofe.log"; then
-	echo "  *** it was rejected for a different reason than the 2-D radiation exchange" >&2; status=1
-fi
 awk '/^conductor = 0/{print "material = 1.0 0"; print "kthermal = 2 400"} /^analysis/{print "convection = 50 20"; print "thermal = 1"} {print}' "$SRC/plate_line_ac.ofe" > "$WORK/f2x_grid.ofe"
 mesh_reject "AC heating (F) on the structured grid" f2x_grid.ofe
-if ! grep -q "needs a 2-D cross-section mesh of 3-node triangles" "$WORK/ofe.log"; then
+if ! grep -q "needs a 2-D cross-section mesh of triangles" "$WORK/ofe.log"; then
 	echo "  *** it was rejected for a different reason than the structured grid" >&2; status=1
 fi
 
@@ -5651,8 +5724,6 @@ awk '/^radiation =/{print; print "radiationexpr = 0.2 + 0.004 * T"; next} {print
 tx_same "(c) e(T) = 0.2 + 0.004 T" txc_t.ofe txc_e.ofe
 awk '/^convection/{print; print "convectionexpr = (T - 1000) / 1000"; next} {print}' "$WORK/thermal_conv.ofe" > "$WORK/txx_neg.ofe"
 ex_runerr "convectionexpr in T that is negative on the faces (runtime)" txx_neg.ofe "is negative or not finite at 640 surface points"
-awk '/^radiation =/{print; print "radiationexpr = 0.2 + 0.004 * T"; print "radiationexchange = 1"; next} {print}' "$WORK/thermal_rad.ofe" > "$WORK/txx_rx.ofe"
-th_reject "radiationexpr in T with radiationexchange" txx_rx.ofe "cannot be combined with a radiationexpr that depends on T"
 
 # ---- 面どうしの相互放射 (radiationexchange、構造格子) ----
 #
@@ -5662,7 +5733,6 @@ th_reject "radiationexpr in T with radiationexchange" txx_rx.ofe "cannot be comb
 echo "[thermal radiation exchange] gray-diffuse surface-to-surface radiation (view factors)"
 cp "$SRC/thermal_cavity.ofe" "$SRC/thermal_rad.ofe" "$WORK/"
 rx_row() { awk -v r="$1" '$0 ~ ("radiation exchange : row " r ",") { print $NF; exit }' "$WORK/ofe.log"; }
-rx_sum() { awk '/sum A F_inf \/ sum A/ { print $NF; exit }' "$WORK/ofe.log"; }
 set -- $(awk 'BEGIN { pi = atan2(0, -1); X = 1; Y = 1
 	F = (2 / (pi * X * Y)) * (log(sqrt((1 + X * X) * (1 + Y * Y) / (1 + X * X + Y * Y))) + X * sqrt(1 + Y * Y) * atan2(X, sqrt(1 + Y * Y)) + Y * sqrt(1 + X * X) * atan2(Y, sqrt(1 + X * X)) - X * atan2(X, 1) - Y * atan2(Y, 1))
 	W = 1; H = 1
@@ -5897,8 +5967,19 @@ sed 's/-0.6e-3 0.6e-3 -0.6e-3 0.6e-3/-0.7e-3 0.7e-3 -0.7e-3 0.7e-3/; s/^mesh = .
 th_run rxan7.ofe
 th_energy "radiation exchange, box edge between the corner mean and the curved centre"
 # (6) 弾くべき入力
-awk '/^radiationexchange/{print; print "radiationtemptable = 0 1 500 1.2"; next} {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrxx_tab.ofe"
-th_reject "radiationexchange with radiationtemptable" thrxx_tab.ofe "cannot be combined with radiationtemptable"
+# (5) ε(T) : 値が一定の表は ε の倍率そのもの、T に依る表は構造格子と六面体の格子 (上の rxt.ofe と同じ格子点) で一致する
+awk '/^radiationexchange/{print; print "radiationtemptable = 0 0.5 500 0.5"; next} {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrx_t1.ofe"
+awk '/^radiation = /{ $3 = $3 / 2 } {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrx_t2.ofe"
+th_run thrx_t1.ofe; r1=$(th_r)
+th_run thrx_t2.ofe
+compare "radiation exchange, constant e(T) table 0.5 == half the emissivity : R [ohm]" "$(th_r)" "$r1" 1e-12
+awk '/^radiationexchange/{print; print "radiationtemptable = 0 0.2 200 1"; next} {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrx_t3.ofe"
+th_run thrx_t3.ofe; r1=$(th_r)
+th_energy "radiation exchange with e(T)"
+awk '/^radiationexchange/{print; print "radiationexpr = 0.2 + 0.004 * T"; next} {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrx_t5.ofe"
+th_run thrx_t5.ofe
+compare "radiation exchange, e(T) expression == table : R [ohm]" "$(th_r)" "$r1" 1e-10
+rx_same "open cavity with e(T)" thrx_t3.ofe thermal_cavity_hex
 awk '/^radiationexchange/{print "radiationexchange = 2"; next} {print}' "$SRC/thermal_cavity.ofe" > "$WORK/thrxx_2.ofe"
 th_reject "radiationexchange = 2" thrxx_2.ofe "invalid radiationexchange data"
 
@@ -5984,12 +6065,8 @@ res=$(awk -v a="$bb1" -v b="$bb2" 'BEGIN { r = 1.342754
 echo "  final B approaches the independent J-A ODE value as 1/T : $res"
 case "$res" in NG*) status=1 ;; esac
 # (4) 弾くべき入力
-awk '/^transient/{print "transient = 1e-5 100 0.5"; next} {print}' "$SRC/lamination_step.ofe" > "$WORK/mtx_cn.ofe"
-th_reject "transient M with theta = 0.5" mtx_cn.ofe "theta = 1 (backward Euler) only"
 awk '/^transient/{print; print "currentsweep = 0.5 1"; next} {print}' "$SRC/lamination_step.ofe" > "$WORK/mtx_sw.ofe"
 th_reject "transient M with currentsweep" mtx_sw.ofe "cannot be combined with currentsweep"
-awk '/^mur/{print "bh = 2 100 0.5"; print "bh = 2 1000 1.0"; next} {print}' "$SRC/lamination_step.ofe" > "$WORK/mtx_bh.ofe"
-th_reject "transient M with a bh curve" mtx_bh.ofe "linear and Jiles-Atherton materials only"
 
 # ---- 断面 2 次元の三角形の格子 (1 次) の静磁場の過渡解析 (M + transient : 渦電流 + ヒステリシス) ----
 #
@@ -6122,6 +6199,196 @@ else
 	diff "$WORK/mt2_qsweep.txt" "$WORK/mt2_qtr.txt" | head -4 >&2
 	status=1
 fi
+
+echo ""
+echo "[per-axis B-H] per-axis curves in F / A and an anisotropic linear mu (anisomur) next to nonlinear materials"
+# 軸ごとの曲線を**直線**にすると、線形の異方性 anisomur と厳密に同じ問題になる (構成則が軸ごとに独立)。非線形の経路の軸の
+# 対応・∇Az の基底での入れ替え・積分点ごとの状態の並びをすべて見る。場が 1 軸に沿うと軸の取り違えが一部しか見えないので、
+# 角のある断面 (構造格子)、面内に 30 度回した三角形の格子、剛体回転した棒で見る。
+# もう 1 つの検査は「使っていない B-H 曲線の材料を足しても線形の異方性の答えが変わらない」: 以前は M の Newton と F の
+# 実効磁気抵抗率が線形の材料を要素ごとのスカラーで持っていて、anisomur が黙って先頭の成分の等方性になっていた
+PX_BH=$(awk 'BEGIN { split("50 400 9", u, " "); split("x y z", a, " "); m = 4e-7 * 3.14159265358979323846
+	for (d = 1; d <= 3; d++) for (j = 1; j <= 2; j++) printf "bh = 2 %s %d %.17g|", a[d], 1000 * j * j, 1000 * j * j * u[d] * m }')
+px_mat() {	# px_mat <in> <out> <lin|bh|mix> [sigma] : 材料 2 を異方性の線形 / 直線の曲線 / 線形 + 使わない曲線 にする
+	awk -v k="$3" -v BH="$PX_BH" -v s="${4:-0}" '/^material/ { print "material = 1.0 " s
+		if (k == "bh") { n = split(BH, b, "|"); for (i = 1; i < n; i++) print b[i] } else print "anisomur = 2 50 400 9"
+		if (k == "mix") { print "material = 1.0 0"; print "bh = 3 100 0.5" } next }
+		/^nlsolver/ { next } /^solver/ && (k != "lin") { print "nlsolver = 60 1e-9 1.0" } { print }' "$WORK/$1" > "$WORK/$2"
+}
+px_z() { awk '/^(Series resistance|Series inductance|Inductance|Resistance) matrix/ { getline; printf "%s ", $1 }' "$WORK/ofe.log"; }
+px_same() {	# px_same <ラベル> <許容> <値の組 1> <値の組 2>
+	res=$(echo "$3 | $4" | awk -v tol="$2" '{ n = (NF - 1) / 2; for (i = 1; i <= n; i++) { d = $i / $(i + n + 1) - 1; if (d < 0) d = -d; if (d > m) m = d }
+		printf "%s (%d values, max %.1e)", ((n >= 1) && (NF == 2 * n + 1) && (m <= tol)) ? "OK" : "NG", n, m + 0 }')
+	echo "  $1 : $res"
+	case "$res" in OK*) ;; *) status=1 ;; esac
+}
+cat > "$WORK/px_two.ofe" <<'EOT'
+OpenFEM 1 0
+xmesh = 0 6 1e-3 6 2e-3
+ymesh = 0 6 0.2e-3 6 0.6e-3 6 1.2e-3
+zmesh = 0 1 1e-4
+material = 1.0 0
+geometry = 2 1 0 2e-3 0.6e-3 1.2e-3 0 1e-4
+geometry = 2 1 1.5e-3 2e-3 0 1.2e-3 0 1e-4
+conductor = 0 1 0 1e-3 0 0.2e-3 0 1e-4
+conductor = 1 1 1e-3 1.5e-3 0.4e-3 0.6e-3 0 1e-4
+conductorsigma = 0 5.8e7
+conductorsigma = 1 5.8e7
+analysis = F
+frequency = 1e5
+tline = Z
+current = 1.0
+solver = 50000 5000 1e-12
+end
+EOT
+sed -e 's/^analysis.*/analysis = M/' -e '/^frequency/d' -e '/^conductorsigma/d' "$WORK/px_two.ofe" > "$WORK/px_twom.ofe"
+grep -v '^#' "$SRC/plate2d_r30.ofe" > "$WORK/px_tri.ofe"
+awk '/^analysis/ { print "analysis = F"; print "frequency = 1e7"; next } { print }' "$WORK/px_tri.ofe" > "$WORK/px_trif.ofe"
+cp "$SRC/plate2d_r30.msh" "$WORK/"
+for c in px_two px_twom px_tri px_trif; do
+	for k in lin bh mix; do
+		px_mat $c.ofe pxr.ofe $k
+		th_run pxr.ofe
+		eval "px_$k=\"\$(px_z)\""
+	done
+	px_same "$c : straight per-axis curves == anisomur" 1e-8 "$px_bh" "$px_lin"
+	px_same "$c : anisomur next to an unused bh material == anisomur alone" 1e-8 "$px_mix" "$px_lin"
+done
+# J-A の芯のとなりに線形の異方性 (同じ直線の曲線と一致)。横に場が曲がる px_two の形で、線形の部分だけ異方性にする
+for k in lin bh; do
+	px_mat px_twom.ofe pxr.ofe $k
+	awk '/^geometry/ && !f { print "material = 1.0 0"; print "ja = 3 1.6e6 1100 1.6e-3 400 0.2"; f = 1 } /^geometry = 2 1 1.5e-3/ { sub(/= 2/, "= 3") }
+		/^current/ { print; print "currentsweep = 1.0 2.0 4.0 3.0 2.0"; next } /^nlsolver/ { next } /^solver/ { print "nlsolver = 400 1e-8 1.0" } { print }' "$WORK/pxr.ofe" > "$WORK/pxj.ofe"
+	th_run pxj.ofe
+	cp "$WORK/ofe.log" "$WORK/pxj_$k.log"
+	eval "px_$k=\"\$(awk '/^ *[0-9]+ +-?[0-9.]+e[-+][0-9]+ +-?[0-9.]+e/ && (NF >= 4) { v = \$3; if (v != 0) printf \"%s \", v }' \"\$WORK/ofe.log\")\""
+done
+px_same "a Jiles-Atherton core next to anisomur == next to straight per-axis curves (current sweep)" 1e-6 "$px_bh" "$px_lin"
+# 本当に非線形 : B が沿う軸にだけ曲線を、他の軸に硬い曲線を与えると等方性と同じ (構造格子の F は場が厳密に 1 方向)
+px_ax() {	# px_ax <曲線を与える軸> <入力> <材料> : その軸だけ元の曲線、他の軸は硬い曲線
+	awk -v soft="$1" 'BEGIN { split("x y z", a, " ") } /^bh/ { if (!f) { f = 1; for (d = 1; d <= 3; d++) {
+	n = split((a[d] == soft) ? "100 0.5 1000 1.0 10000 1.2" : "2000 0.1 20000 0.2 200000 0.24", c, " ")
+	for (i = 1; i < n; i += 2) print "bh = '"$3"' " a[d] " " c[i] " " c[i + 1] } } next } { print }' "$SRC/$2" > "$WORK/pxa.ofe"
+	th_run pxa.ofe
+}
+(cd "$WORK" && "$OFE" -n 2 "$SRC/plate_line_bh_ac.ofe" > /dev/null 2>&1); z0=$(px_z)
+px_ax x plate_line_bh_ac.ofe 2; px_same "plate_line_bh_ac, the curve along B (x), stiff curves elsewhere == isotropic" 1e-8 "$(px_z)" "$z0"
+# 3 次元 (剛体回転した棒、導体そのものが異方性の磁性体) : 1 次・2 次の四面体と 2 次の六面体、周波数領域・過渡解析・交流の発熱
+for m in bar_tet_c bar_tet2c bar_hex2; do
+	awk 'BEGIN { ca = cos(0.5); sa = sin(0.5); cb = cos(0.7); sb = sin(0.7) } /^\$Nodes/ { f = 1; print; next } /^\$EndNodes/ { f = 0 }
+		f && (NF == 4) { x = ca * $2 - sa * $3; y = sa * $2 + ca * $3; printf "%s %.17g %.17g %.17g\n", $1, x, cb * y - sb * $4, sb * y + cb * $4; next } { print }' "$SRC/$m.msh" > "$WORK/pxr_$m.msh"
+	for ex in fr tr th; do
+		for k in lin bh; do
+			awk -v m="pxr_$m.msh" -v ex=$ex '/^#/ { next } /^mesh/ { print "mesh = " m; next } /^frequency/ { print ((ex == "tr") ? "transient = 2e-5 4" : "frequency = 2e4"); next }
+				/^voltage/ { if (ex == "th") print "current = 1.0" } /^solver/ { print "gauge = 1"; print "direct = 1"
+				if (ex == "th") { print "kthermal = 2 400"; print "convection = 500 20"; print "tempco = 2 3.9e-3 20"; print "thermal = 20.0 20 1e-7" } } { print }' "$SRC/bar_eddy.ofe" > "$WORK/pxb.ofe"
+			px_mat pxb.ofe pxr.ofe $k 5.8e7
+			th_run pxr.ofe
+			case $ex in
+				tr) v=$(awk -F, 'NR > 1 { printf "%s ", $3 }' "$WORK/ofe_transient.csv") ;;
+				th) v="$(th_r) $(th_t)" ;;
+				*) v=$(px_z) ;;
+			esac
+			eval "px_$k=\"\$v\""
+		done
+		px_same "$m rotated in space, $ex : straight per-axis curves == anisomur" 1e-6 "$px_bh" "$px_lin"
+	done
+done
+
+# ---- 静磁場の過渡解析の B-H 曲線、J-A と B-H 曲線の混在 ----
+#
+# 以前は M + transient の bh を入力エラーにし、ja と別の材料に付けた bh は電流掃引で黙って線形 (mur の値) として解いていた。
+# 残差は assemble_ja / assemble_ja_tri の中で bh_point2 (H と厳密な接線) を使い、行列は assemble_ja_matrix。
+#   (a) 導電性の B-H の積層板 (σ = 1e7、折れ線の節点をまたぐ ±2 A の往復) : 独立に書いた 1 次元の後退 Euler + Newton
+#       (lam_bh.awk) の B(t)・H(t) に印字の桁 (構造格子は同じ離散化なので丸めまで同じ)、三角形 (1 次 / 2 次) は 1e-3 T
+#   (b) 接線の誤りは答えを変えず反復回数だけを増やすので反復の総数を見る (実測 245 / 291 / 285、上限 1 刻み平均 3 回)。
+#       2・dν/dB² の rank-1 項の非対角は軸に平行な格子では効かないので、面内に 30 度回した格子の回数も一致させる
+#   (c) σ = 0 の単調な 1 刻みの終わりが静磁場の Newton (B-H、軸ごとの曲線) の L に一致
+#   (d) J-A の層 + B-H の層 (直列) : H = I/W は両方の層で同じなので、J-A の層の B は J-A だけの線路と全桁一致し、
+#       磁束の増えた分は曲線の値 (B(H) − μ0 H) d。ベクトル J-A・三角形・過渡解析 (σ = 0 と渦電流) でも成り立つ
+echo "[transient M + bh] B-H curves in the time domain and next to a hysteretic material"
+cp "$SRC/plate_line_ja.ofe" "$SRC/plate_line_ja_eddy.ofe" "$SRC/plate_line_bh.ofe" "$SRC/plate_line_bh_aniso.ofe" "$SRC/lam_bh.awk" "$WORK/"
+tbw="0 0 0.001 0.5 0.002 1 0.003 2 0.004 1 0.005 0 0.006 -1 0.007 -2 0.008 -1 0.009 0 0.01 1 0.011 2"
+awk '/^material/{print "material = 1.0 1e7"; next} /^ja =/{print "bh = 2 100 0.5"; print "bh = 2 1000 1.0"; print "bh = 2 10000 1.2"; next} /^jasub/{next} {print}' \
+	"$WORK/plate_line_ja_eddy.ofe" > "$WORK/tb_s.ofe"
+tb_tri() {	# tb_tri <格子> <出力>
+	awk -v m="$1" '/^xmesh|^ymesh|^zmesh|^geometry|^conductor =|^tline/{next} /^material/{print "mesh = " m; print; next}
+		/^bh = 2 10000/{print; print "region = 1 2"; print "electrode = 10 0"; print "electrode = 11 1"; print "conductorsigma = 0 5.8e7"; print "conductorsigma = 1 5.8e7"; next}
+		/^analysis/{print; print "tline = X"; next} {print}' "$WORK/tb_s.ofe" > "$WORK/$2"
+}
+tb_tri lam2d.msh tb_t1.ofe; tb_tri lam2d_p2.msh tb_t2.ofe; tb_tri lam2d_r30.msh tb_tr.ofe
+for n in 10 80; do
+	awk -v d=0.2e-3 -v n=$n -v sig=1e7 -v W=1e-3 -v T=0.011 -v ns=110 -v wave="$tbw" -v bh="100 0.5 1000 1 10000 1.2" -f "$WORK/lam_bh.awk" > "$WORK/tb_ref$n.txt"
+done
+tb_cmp() {	# tb_cmp <ラベル> <ofe の名前> <参照の n> <B の許容 [T]> <H の許容 [A/m]>
+	mt2_csv "$2.ofe" "$2"
+	res=$(tail -n +2 "$WORK/$2.csv" | tr -d '\r' | tr ',' ' ' | paste -d' ' "$WORK/tb_ref$3.txt" - | awk -v tb="$4" -v th="$5" '
+		{ d = $2 - $8; if (d < 0) d = -d; if (d > m) m = d; d = $3 - $7; if (d < 0) d = -d; if (d > h) h = d; it += $9; if (NF == 9) n++ }
+		END { printf "%s (%d steps, max %.1e T, %.1e A/m, %d iterations)", ((n == 110) && (m <= tb) && (h <= th) && (it <= 330)) ? "OK" : "NG", n, m, h, it }')
+	echo "  $1 vs 1-D reference : $res"
+	case "$res" in NG*) status=1 ;; esac
+	mt_energy "$1" 1e-8
+}
+tb_cmp "B-H lamination + eddy currents, structured grid" tb_s 10 2e-8 2e-5
+tb_cmp "B-H lamination + eddy currents, triangles" tb_t1 80 1e-3 0.2
+tb_cmp "B-H lamination + eddy currents, order-2 triangles" tb_t2 80 1e-3 0.2
+mt2_csv tb_tr.ofe tb_tr
+mt2_cmp "B-H lamination, triangles rotated 30 degrees == unrotated : B_mean(t) and iterations" tb_tr tb_t1 1e-8 it
+# (c) σ = 0 : 終わりの L == 静磁場
+for c in plate_line_bh plate_line_bh_aniso; do
+	th_run $c.ofe; ls0=$(awk '/Inductance matrix/ { getline; print $1 }' "$WORK/ofe.log")
+	sed 's/^end$/transient = 1 5\nwaveform = 0 0 1 1\nend/' "$WORK/$c.ofe" | awk '/^nlsolver/{print "nlsolver = 50 1e-10 1.0"; next} {print}' > "$WORK/tb_0.ofe"
+	th_run tb_0.ofe; ls1=$(awk '/Inductance matrix/ { getline; print $1 }' "$WORK/ofe.log")
+	compare "$c : sigma = 0 transient ends at the static B-H solution : L [H/m]" "$ls1" "$ls0" 1e-6
+done
+# (d) J-A の層 + B-H の層
+tb_mix() {	# tb_mix <入力> <材料 3 : bh | lin> <出力> : 芯の上半分 (0.15〜0.25 mm) を材料 3 にする
+	awk -v v="$2" '/^geometry/{print "geometry = 2 1 0 1e-3 0.05e-3 0.15e-3 0 1e-4"; print "material = 1.0 0"
+		if (v == "bh") { print "bh = 3 100 0.5"; print "bh = 3 1000 1.0"; print "bh = 3 10000 1.2" }
+		print "geometry = 3 1 0 1e-3 0.15e-3 0.25e-3 0 1e-4"; next} {print}' "$WORK/$1" > "$WORK/$3"
+}
+tb_sw() { awk '/Jiles-Atherton hysteresis/ { f = 1; next } f && (NF == 6) && ($1 ~ /^[0-9]+$/) && ($2 ~ /e/) { print $1, $2, $4, $5 }' "$WORK/ofe.log" > "$WORK/$1"; }
+# 磁束の差 : 線形 (μr = 1) の材料 3 との差が (B(H) − μ0 H) d (H = I/W、d = 0.1 mm)、J-A の層の B は全桁一致
+tb_chk() {	# tb_chk <ラベル> <bh の表> <lin の表> <点の数>
+	res=$(paste -d' ' "$WORK/$2" "$WORK/$3" | awk -v np="$4" '
+		function bh(h) { return (h < 100) ? h * 0.005 : (h < 1000) ? 0.5 + (h - 100) / 1800 : 1 + (h - 1000) / 45000 }
+		{ n++; if ($3 != $7) bad++; i = $2; if (i < 0) i = -i; if (i > 0) { h = i / 1e-3; e = (bh(h) - 4e-7 * atan2(0, -1) * h) * 1e-4; d = ($4 - $8) * i / e - 1; if (d < 0) d = -d; if (d > m) m = d } }
+		END { printf "%s (%d points, B of the J-A layer differs at %d, flux of the B-H layer err %.1e)", ((n == np) && !bad && (m <= 2e-5)) ? "OK" : "NG", n, bad, m }')
+	echo "  $1 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+tb_mix plate_line_ja.ofe bh tb_mb.ofe; tb_mix plate_line_ja.ofe lin tb_ml.ofe
+th_run tb_mb.ofe; tb_sw tb_mb.txt
+# 横の磁気抵抗率の手当て (max(ν, dh/db)) が無いと 0 A の点が 58 / 64 回 (実測。手当てありで 21 / 24)
+res=$(awk '/Jiles-Atherton hysteresis/ { f = 1; next } f && (NF == 6) && ($1 ~ /^[0-9]+$/) && ($2 ~ /e/) { if ($6 > m) m = $6; n++ }
+	END { printf "%s (%d points, at most %d iterations)", ((n == 11) && (m <= 40)) ? "OK" : "NG", n, m }' "$WORK/ofe.log")
+echo "  J-A layer + B-H layer : iterations per sweep point : $res"
+case "$res" in NG*) status=1 ;; esac
+res=$(awk '/hysteresis work/ { for (i = 1; i <= NF; i++) { if ($i == "terminals") a = $(i + 2); if ($i == "H.dB)") b = $(i + 2) } }
+	END { d = (b != 0) ? a / b - 1 : 1; if (d < 0) d = -d; printf "%s (rel %.1e)", (d < 1e-7) ? "OK" : "NG", d }' "$WORK/ofe.log")
+echo "  J-A layer + B-H layer : work of the terminals == int H.dB : $res"
+case "$res" in NG*) status=1 ;; esac
+th_run tb_ml.ofe; tb_sw tb_ml.txt
+tb_chk "J-A layer + B-H layer, current sweep" tb_mb.txt tb_ml.txt 11
+# 過渡解析 (σ = 0、刻みを掃引の点に) は同じ材料の掃引と全桁一致
+awk '/^currentsweep/{print "transient = 11 11"; print "waveform = 0 0 1 0.5 2 1 3 2 4 1 5 0 6 -1 7 -2 8 -1 9 0 10 1 11 2"; next} {print}' "$WORK/tb_mb.ofe" > "$WORK/tb_m0.ofe"
+th_run tb_m0.ofe
+res=$(tail -n +2 "$WORK/ofe_transient.csv" | tr -d '\r' | tr ',' ' ' | paste -d' ' "$WORK/tb_mb.txt" - | awk '
+	{ n++ } $2 == 0 { next }		# 0 A の L は定義できない
+	{ d = $4 * $2 - $7; if (d < 0) d = -d; if (d > m) m = d; if ($7 > x) x = $7 } END { printf "%s (%d steps, max %.1e of %.1e Wb/m)", ((n == 11) && (m <= 2e-6 * x)) ? "OK" : "NG", n - 0, m, x }')
+echo "  J-A layer + B-H layer : sigma = 0 transient == current sweep, flux : $res"
+case "$res" in NG*) status=1 ;; esac
+mt_energy "J-A layer + B-H layer, sigma = 0 transient" 1e-7
+# 三角形 (導体を J-A、間隙を B-H) : 導体の J-A の B は間隙を線形にしたときと同じ
+awk '/^material/{print; next} /^region = 10 2/{print "material = 1.0 0"; if (v == "bh") { print "bh = 3 100 0.5"; print "bh = 3 1000 1.0"; print "bh = 3 10000 1.2" }; print "region = 1 3"} {print}' v=bh "$WORK/mt2_qsw.ofe" > "$WORK/tb_qb.ofe"
+awk '/^region = 10 2/{print "material = 1.0 0"; print "region = 1 3"} {print}' "$WORK/mt2_qsw.ofe" > "$WORK/tb_ql.ofe"
+th_run tb_qb.ofe; tb_sw tb_qb.txt; th_run tb_ql.ofe; tb_sw tb_ql.txt
+res=$(paste -d' ' "$WORK/tb_qb.txt" "$WORK/tb_ql.txt" | awk '
+	function bh(h) { return (h < 100) ? h * 0.005 : (h < 1000) ? 0.5 + (h - 100) / 1800 : 1 + (h - 1000) / 45000 }
+	{ n++; d = $3 / $7 - 1; if (d < 0) d = -d; if (d > b) b = d; h = $2 / 1e-3; d = ($4 - $8) * $2 / ((bh(h) - 4e-7 * atan2(0, -1) * h) * 0.2e-3) - 1; if (d < 0) d = -d; if (d > m) m = d }
+	END { printf "%s (%d points, B of the J-A conductors %.1e, flux of the B-H gap err %.1e)", ((n == 3) && (b <= 1e-6) && (m <= 1e-5)) ? "OK" : "NG", n, b, m }')
+echo "  order-2 triangles, J-A conductors + B-H gap : $res"
+case "$res" in NG*) status=1 ;; esac
 
 # ---- 3 次四面体 (20 節点、gmsh の tet20 / tri10) ----
 #
@@ -6702,7 +6969,7 @@ th_reject "order-3 edge self test (E) with a bh material" prx_ebh.ofe "supports 
 #       (bar_air_yw_hex3、yawall) でも通る (電極の節点を木の根にするので、1 次と違い awall でつながっている必要は無い)
 #   (g) 場の出力 (100 Hz、中心の B・J) : 四面体と同じ恒等式
 #   (h) B-H 曲線 (周波数領域の実効磁気抵抗率法、層が非線形で H が一様) : 自己無撞着な閉形式に 1e-7
-#   (i) 対応しない組み合わせ (時間領域・熱連成のゲージ固定) は理由をつけて弾く。E は「1 次の格子」の理由で ([order-3 hex/prism] の h3x_e)。
+#   (i) 対応しない組み合わせ (時間領域・熱連成のゲージ固定) は理由をつけて弾く。
 #       過渡解析は [A transient] の (g)、交流の発熱は [thermal_ac] の (2d)
 echo "[A hex order 2+] 3-D eddy current on hexahedra of order 2 and up (sub-edge Nedelec / nodal elements)"
 for m in bar_hex2 bar_hex3 bar_hex4 bar_air_hex2 bar_air_hex3 bar_air_yw_hex3; do cp "$SRC/$m.msh" "$WORK/"; done
@@ -6714,6 +6981,21 @@ set -- $(pr_err "$P2R" "$P2L" "$hbre" "$hble"); h2r=$1; h2l=$2
 p2_case "hexahedra order 3, 100 kHz" bar_hex3.msh 1e5 2e-4
 hr3=$P2R; hl3=$P2L
 set -- $(pr_err "$P2R" "$P2L" "$hbre" "$hble"); h3r=$1; h3l=$2
+# (a') serendipity の格子 (面心・体心を落とした bar_hex2 / bar_prismy2f) は 27 / 18 節点に上げるので、元の格子と 1e-9 で一致
+ser_same() {	# ser_same <ラベル> <格子> <完全形の型> <serendipity の型> <節点数>
+	awk -v t0="$3" -v t1="$4" -v nn="$5" '/^\$Elements/ { e = 1; print; next } /^\$EndElements/ { e = 0 }
+		e && ($2 == t0) { s = $1 " " t1; for (i = 3; i <= 3 + $3 + nn; i++) s = s " " $i; print s; next }
+		e && ($2 == 10) { s = $1 " 16"; for (i = 3; i <= 3 + $3 + 8; i++) s = s " " $i; print s; next } { print }' "$SRC/$2.msh" > "$WORK/ser_b.msh"
+	cp "$SRC/$2.msh" "$WORK/ser_a.msh"
+	for i in a b; do grep -v '^#' "$WORK/bar_eddy.ofe" | awk -v m="ser_$i.msh" '/^mesh/{print "mesh = " m; next} /^frequency/{print "frequency = 1e5"; next} {print}' > "$WORK/ser_$i.ofe"; done
+	set -- "$1" $(p2_rl ser_a.ofe) $(p2_rl ser_b.ofe)
+	res=$(awk -v a="$2" -v b="$4" -v c="$3" -v d="$5" 'BEGIN { x = (a > 0) ? b / a - 1 : 1; y = (c > 0) ? d / c - 1 : 1; if (x < 0) x = -x; if (y < 0) y = -y
+		printf "%s (%.1e, %.1e)", ((x < 1e-8) && (y < 1e-8)) ? "OK" : "NG", x, y }')
+	echo "  $1 : R, L == the full Lagrange mesh : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+ser_same "20-node serendipity hexahedra (raised to 27 nodes), A at 100 kHz" bar_hex2 12 17 20
+ser_same "15-node serendipity prisms (raised to 18 nodes), A at 100 kHz" bar_prismy2f 13 18 15
 pr_ratio "hexahedra : order 3 beats order 2 at 100 kHz" "$h2r" "$h2l" "$h3r" "$h3l" 30
 p2_case "hexahedra order 4, 100 kHz" bar_hex4.msh 1e5 1e-5
 set -- $(pr_err "$P2R" "$P2L" "$hbre" "$hble"); h4r=$1; h4l=$2
@@ -7207,8 +7489,8 @@ for m in bar_tet bar_tet2c bar_hex3; do
 	done
 done
 # (d) 弾くべき入力
-grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^frequency/{next} /^analysis/{print "transient = 2e-4 10 0.5"} {print}' > "$WORK/a3tx_cn.ofe"
-th_reject "A + transient with theta = 0.5" a3tx_cn.ofe "theta = 1 (backward Euler) only"
+grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^frequency/{next} /^analysis/{print "transient = 2e-4 10 0.4"} {print}' > "$WORK/a3tx_cn.ofe"
+th_reject "A + transient with theta < 0.5 (conditionally stable)" a3tx_cn.ofe "invalid transient data"
 # (e) 10 節点四面体 (bar_tet2.msh) : 2 次の Nedelec の過渡解析 (eddy3d_p2.c の solve_eddy3d_p2_transient)。
 #     同じ 3 つの検査 : 段差を保つと I = G_dc V (G = 7250 S、1e-9)、仕事の恒等式、10 kHz の正弦波の
 #     2 周期目が 2 次の周波数領域の Y に 1 次で近づく (1 周期 16 -> 32 点で比 1.7〜2.3、Richardson 1e-2 以内、
@@ -7308,6 +7590,144 @@ res=$(awk -v gr="$yre" -v gi="$yim" -v a1="$hr16" -v b1="$hi16" -v a2="$hr32" -v
 	printf "%s (16 steps %.2e, 32 steps %.2e, ratio %.2f; Richardson %.2e)", ok, e1, e2, q, er }')
 echo "  order-3 hexahedra, sine at 10 kHz : steady state -> frequency-domain Y (backward Euler, first order) : $res"
 case "$res" in NG*) status=1 ;; esac
+
+echo ""
+echo "[transient theta] Crank-Nicolson and several ports in the transient eddy-current solvers (M / A)"
+# θ 法は「刻み θΔt の後退 Euler + 外挿」と同じなので、線形の経路だけでなく J-A・B-H の固定点もそのまま使う。
+#   (a) 滑らかな波形で時間の次数 : 仕事 W_joule(t_end) の差の比が後退 Euler で 2、CN で 4 (1 次・2 次の四面体、3 次の六面体、M)
+#   (b) 仕事の恒等式 (端子 = 磁気 + Joule) は θ に依らず厳密。刻みの仕事の 1/θ 倍を忘れる誤りはここでなく (a) と (c) で落ちる
+#   (c) 直線の B-H 曲線 == 線形の μr = 50 (θ = 0.5 で): 非線形の要素の磁気の仕事は刻みの始めの B (外挿した値) から取る
+#   (d) 3 端子の棒 : 相反 I_2 (ポート 1 を駆動) == I_1 (ポート 2 を駆動)、長い時間の極限 == analysis R の G 行列
+tt_wave=$(awk 'BEGIN { printf "waveform ="; for (i = 0; i <= 100; i++) printf " %.9g %.12g", i * 4e-7, (1 - cos(atan2(0, -1) * i / 100)) / 2 }')
+tt_mk() {	# tt_mk <格子> <transient の値> <材料に足す行 (| 区切り)> <出力>
+	awk -v m="$1" -v tr="$2" -v ex="$3" -v w="$tt_wave" '/^#/ || /^frequency/ { next } /^mesh/ { print "mesh = " m; next }
+		/^region/ { n = split(ex, e, "|"); for (i = 1; i <= n; i++) if (e[i] != "") print e[i] }
+		/^analysis/ { print "transient = " tr; print w; print "gauge = 1"; print "direct = 1"; print "nlsolver = 100 1e-10 1" } { print }' "$SRC/bar_eddy.ofe" > "$WORK/$4"
+}
+tt_ratio() {	# tt_ratio <ラベル> <値 N> <値 2N> <値 4N> <下限> <上限>
+	res=$(awk -v a="$2" -v b="$3" -v c="$4" -v lo="$5" -v hi="$6" 'BEGIN { q = (b != c) ? (a - b) / (b - c) : 0
+		printf "%s (%.8e %.8e %.8e, ratio %.2f)", ((q > lo) && (q < hi)) ? "OK" : "NG", a, b, c, q }')
+	echo "  $1 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+cp "$SRC/bar_tet_c.msh" "$SRC/bar_tet2c.msh" "$SRC/bar_hex3.msh" "$SRC/plate_line_ja_eddy.ofe" "$WORK/"
+for m in bar_tet_c bar_tet2c bar_hex3; do
+	for th in 1 0.5; do
+		v=""
+		for ns in 10 20 40; do
+			tt_mk $m.msh "4e-5 $ns $th" "" tt.ofe
+			th_run tt.ofe
+			v="$v $(awk -F, 'END { print $6 }' "$WORK/ofe_transient.csv")"
+		done
+		if [ $th = 1 ]; then set -- 1.6 2.4; n="backward Euler, first order"; else set -- 3.6 4.4; n="Crank-Nicolson, second order"; fi
+		tt_ratio "$m, $n : Joule loss, dt -> dt/2 -> dt/4" $v "$1" "$2"
+	done
+	a3_energy "$m, Crank-Nicolson"
+done
+# (c)
+tt_bh=$(awk 'BEGIN { m = 50 * 4e-7 * 3.14159265358979323846; for (i = 1; i <= 4; i++) printf "bh = 2 %d %.17g|", 100 * 10 ^ i, 100 * 10 ^ i * m }')
+for m in bar_tet_c bar_tet2c bar_hex3; do
+	tt_mk $m.msh "4e-5 8 0.5" "mur = 2 50" tt.ofe; sed 's/^mur = .*/anisomur = 2 50 50 50/' "$WORK/tt.ofe" > "$WORK/tt_l.ofe"
+	th_run tt_l.ofe; cp "$WORK/ofe_transient.csv" "$WORK/tt_l.csv"
+	tt_mk $m.msh "4e-5 8 0.5" "$tt_bh" tt_b.ofe
+	th_run tt_b.ofe
+	res=$(paste -d, "$WORK/tt_l.csv" "$WORK/ofe_transient.csv" | awk -F, 'NR > 1 { for (i = 3; i <= 6; i++) { s = $i; if (s < 0) s = -s; if (s > x[i]) x[i] = s; d = $i - $(i + 7); if (d < 0) d = -d; if (d > m[i]) m[i] = d } n++ }
+		END { for (i = 3; i <= 6; i++) if (x[i] > 0) { r = m[i] / x[i]; if (r > w) w = r } printf "%s (%d steps, max %.1e)", ((n == 8) && (w < 1e-7)) ? "OK" : "NG", n, w }')
+	echo "  $m, Crank-Nicolson : straight B-H curve == mur 50 (I and the three works) : $res"
+	case "$res" in NG*) status=1 ;; esac
+done
+# M : 積層板 (1 次の三角形ではなく構造格子) に滑らかな電流を掛ける。J-A も θ = 0.5 で端子の仕事の恒等式が残る
+v1=""; v2=""
+for ns in 20 40 80; do
+	for th in 1 0.5; do
+		awk -v n=$ns -v th=$th '/^transient/ { print "transient = 1e-5 " n " " th; printf "waveform ="; for (i = 0; i <= 100; i++) printf " %.9g %.12g", i * 1e-7, (1 - cos(atan2(0, -1) * i / 100)) / 2; print ""; next } /^waveform/ { next } { print }' \
+			"$SRC/lamination_step.ofe" > "$WORK/tt_m.ofe"
+		th_run tt_m.ofe
+		w=$(mt2_loss "$WORK/ofe.log")
+		if [ $th = 1 ]; then v1="$v1 $w"; else v2="$v2 $w"; fi
+	done
+done
+mt_energy "M, lamination, Crank-Nicolson" 1e-9
+tt_ratio "M, lamination, backward Euler, first order : eddy loss" $v1 1.6 2.4
+tt_ratio "M, lamination, Crank-Nicolson, second order : eddy loss" $v2 3.6 4.4
+awk '/^transient/ { print $0 " 0.5"; next } { print }' "$SRC/plate_line_ja_eddy.ofe" > "$WORK/tt_ja.ofe"
+th_run tt_ja.ofe
+mt_energy "M, hysteresis + eddy currents, Crank-Nicolson" 1e-8
+compare "M, hysteresis + eddy currents : eddy loss, Crank-Nicolson vs backward Euler (110 steps) [J/m]" "$(mt2_loss "$WORK/ofe.log")" "$(th_run plate_line_ja_eddy.ofe > /dev/null; mt2_loss "$WORK/ofe.log")" 4e-2
+# (d) x = L の電極を z で 2 つに割る (間の三角形は電極から外す)
+awk '/^\$Nodes/ { f = 1; print; next } /^\$EndNodes/ { f = 0 } /^\$Elements/ { g = 1; print; next } /^\$EndElements/ { g = 0 }
+	f && (NF == 4) { z[$1] = $4; if ($4 > zm) zm = $4 }
+	g && ($2 == 2) && ($4 == 11) { c = (z[$6] + z[$7] + z[$8]) / 3 / zm; t = (c < 0.36) ? 11 : (c > 0.64) ? 12 : 99; $4 = t; $5 = t } { print }' "$SRC/bar_tet.msh" > "$WORK/tt_3.msh"
+awk '/^#/ || /^frequency/ { next } /^mesh/ { print "mesh = tt_3.msh"; next } /^electrode = 11/ { print; print "electrode = 12 2"; next }
+	/^analysis/ { print "transient = 2e-4 40 0.6" } { print }' "$SRC/bar_eddy.ofe" > "$WORK/tt_3.ofe"
+th_run tt_3.ofe
+awk '/^transient/ || /^awall/ { next } /^analysis/ { print "analysis = R"; next } { print }' "$WORK/tt_3.ofe" > "$WORK/tt_3r.ofe"
+cp "$WORK/ofe_transient.csv" "$WORK/tt_3.csv"; cp "$WORK/ofe.log" "$WORK/tt_3.log"
+th_run tt_3r.ofe; (cd "$WORK" && "$OFE_POST" > /dev/null 2>&1)
+res=$(awk -F, 'NR == FNR { if ($1 == "G") { f = 2; next } if (f && ($1 ~ /^[12]$/)) { g[$1, 1] = $2; g[$1, 2] = $3; f-- } next }
+	FNR > 1 { a[$1, $2, 1] = $4; a[$1, $2, 2] = $5; if ($1 == 1) { t[++n] = $2 } }
+	END { for (i = 1; i <= n; i++) { d = a[1, t[i], 2] - a[2, t[i], 1]; s = a[1, t[i], 2]; if (s < 0) s = -s; if (d < 0) d = -d; if (s > x) x = s; if (d > m) m = d }
+		for (i = 1; i <= 2; i++) for (j = 1; j <= 2; j++) { d = (g[i, j] != 0) ? a[j, t[n], i] / g[i, j] - 1 : 1; if (d < 0) d = -d; if (d > w) w = d }
+		printf "%s (%d steps, reciprocity %.1e, DC limit %.1e, G12/G11 = %.3f)", ((n == 40) && (x > 0) && (m < 1e-7 * x) && (w < 1e-6)) ? "OK" : "NG", n, m / x, w, g[1, 2] / g[1, 1] }' "$WORK/rlc.csv" "$WORK/tt_3.csv")
+echo "  three-terminal bar : I_2(port 1 driven) == I_1(port 2 driven), long-time limit == G of analysis R : $res"
+case "$res" in NG*) status=1 ;; esac
+awk '/^analysis/ { print "bh = 2 100 0.5" } { print }' "$WORK/tt_3.ofe" > "$WORK/tt_3x.ofe"
+th_reject "three-terminal bar with a bh material" tt_3x.ofe "requires exactly one port"
+
+echo ""
+echo "[A + transient, mixed first-order meshes] B-H and J-A with a state per integration point (tetrahedra, hexahedra, prisms, pyramids)"
+# 状態は剛性の積分点ごと (eddy3d.c の ed_ja_*)。六面体・角柱だけの格子は別の実装 (eddy3d_pr.c の次数 1) に行くので、
+# **離れた所にピラミッド 1 個 (導体でも電極でもない) を足すだけで経路が切り替わり、解く空間は同じ** : 2 つの実装の I(t) と仕事が一致する。
+# ピラミッドを含む格子は直線の曲線 == 線形で見る (種別ごとの積分点・重み・∇×W の取り違えが落ちる)
+tm_mk() {	# tm_mk <格子> <刻み> <材料に足す行 (| 区切り)> <出力> [電圧]
+	awk -v vo="${5:-1}" -v m="$1" -v n="$2" -v ex="$3" '/^#/ || /^frequency/ { next } /^mesh/ { print "mesh = " m; next }
+		/^region/ { k = split(ex, e, "|"); for (i = 1; i <= k; i++) if (e[i] != "") print e[i]; print; print "region = 77 0"; next }
+		/^voltage/ { next } /^analysis/ { print "voltage = " vo; print "transient = 4e-5 " n; printf "waveform ="; for (i = 0; i <= 40; i++) printf " %.9g %.12g", i * 1e-6, sin(atan2(0, -1) * i / 40); print ""
+			print "nlsolver = 100 1e-8 1" } { print }' "$SRC/bar_eddy.ofe" > "$WORK/$4"
+}
+tm_far() {	# tm_far <格子> <出力> : 離れたピラミッド 1 個を足す (四面体は六面体と同じ格子に置けない)
+	awk '/^\$Nodes/ { print; getline; n = $1; print n + 5; f = 1; next } /^\$EndNodes/ { f = 0; print n + 1, 1, 0, 0; print n + 2, 1.0001, 0, 0; print n + 3, 1.0001, 1e-4, 0; print n + 4, 1, 1e-4, 0; print n + 5, 1.00005, 5e-5, 1e-4 }
+		/^\$Elements/ { print; getline; m = $1; print m + 1; next } /^\$EndElements/ { print m + 1, 7, 2, 77, 77, n + 1, n + 2, n + 3, n + 4, n + 5 } { print }' "$WORK/$1" > "$WORK/$2"
+}
+tm_box() {	# tm_box <1 = 角柱 (x-z 面を対角線で割る) / 0 = 六面体> <出力> : bar_hex.msh と似た棒を 4 x 2 x 4 に切った粗い格子。
+	# 厚さを x と z で変える (まっすぐな棒は場が z だけに依り、積分点の y と z を取り違えても等価になる。実測)
+	awk -v pr="$1" 'function id(i, j, k) { return 1 + k + 5 * (j + 3 * i) }
+		function q(t, a, b, c, d) { e[++m] = "3 2 " t " " t " " a " " b " " c " " d }
+		BEGIN { for (i = 0; i <= 4; i++) for (j = 0; j <= 2; j++) for (k = 0; k <= 4; k++) nd[id(i, j, k)] = sprintf("%.17g %.17g %.17g", i * 5e-4, j * 1.25e-4 * (1 + 0.4 * i / 4 * k / 4 + 0.3 * k / 4), k * 2.5e-4)
+			for (j = 0; j < 2; j++) for (k = 0; k < 4; k++) for (s = 0; s < 2; s++) { i = 4 * s
+				q(10 + s, id(i, j, k), id(i, j, k + 1), id(i, j + 1, k + 1), id(i, j + 1, k)); q(20, id(i, j, k), id(i, j, k + 1), id(i, j + 1, k + 1), id(i, j + 1, k)) }
+			for (i = 0; i < 4; i++) for (j = 0; j < 2; j++) for (s = 0; s < 2; s++) { k = 4 * s; q(20, id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k)) }
+			for (i = 0; i < 4; i++) for (j = 0; j < 2; j++) for (k = 0; k < 4; k++) {
+				if (!pr) { e[++m] = "5 2 1 1 " id(i, j, k) " " id(i + 1, j, k) " " id(i + 1, j + 1, k) " " id(i, j + 1, k) " " id(i, j, k + 1) " " id(i + 1, j, k + 1) " " id(i + 1, j + 1, k + 1) " " id(i, j + 1, k + 1); continue }
+				e[++m] = "6 2 1 1 " id(i, j, k) " " id(i, j, k + 1) " " id(i + 1, j, k) " " id(i, j + 1, k) " " id(i, j + 1, k + 1) " " id(i + 1, j + 1, k)
+				e[++m] = "6 2 1 1 " id(i + 1, j, k) " " id(i, j, k + 1) " " id(i + 1, j, k + 1) " " id(i + 1, j + 1, k) " " id(i, j + 1, k + 1) " " id(i + 1, j + 1, k + 1) }
+			printf "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n75\n"; for (i = 1; i <= 75; i++) print i, nd[i]
+			printf "$EndNodes\n$Elements\n%d\n", m; for (i = 1; i <= m; i++) print i, e[i]; print "$EndElements" }' > "$WORK/$2"
+}
+tm_same() {	# tm_same <ラベル> <csv a> <刻み> <許容>
+	res=$(paste -d, "$WORK/$2" "$WORK/ofe_transient.csv" | awk -F, -v ns="$3" -v tol="$4" 'NR > 1 { for (i = 3; i <= 6; i++) { s = $i; if (s < 0) s = -s; if (s > x[i]) x[i] = s; d = $i - $(i + 7); if (d < 0) d = -d; if (d > m[i]) m[i] = d } n++ }
+		END { for (i = 3; i <= 6; i++) if (x[i] > 0) { r = m[i] / x[i]; if (r > w) w = r } printf "%s (%d steps, max %.1e)", ((n == ns) && (x[3] > 0) && (w < tol)) ? "OK" : "NG", n, w }')
+	echo "  $1 : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
+cp "$SRC/bar_pyr_a.msh" "$SRC/bar_mix_tri1.msh" "$WORK/"; tm_box 0 tm_hex.msh; tm_box 1 tm_prism.msh
+for m in bar_pyr_a bar_mix_tri1; do
+	tm_mk $m.msh 8 "anisomur = 2 50 50 50" tm.ofe; th_run tm.ofe; cp "$WORK/ofe_transient.csv" "$WORK/tm_l.csv"
+	tm_mk $m.msh 8 "$tt_bh" tm.ofe; th_run tm.ofe
+	tm_same "$m : straight B-H curve == mur 50 (I and the three works)" tm_l.csv 8 1e-7
+	tm_mk $m.msh 20 "ja = 2 1.6e6 1100 1.6e-3 400 0.2" tm.ofe 0.01; th_run tm.ofe
+	a3_energy "$m, J-A"
+done
+for m in tm_hex tm_prism; do
+	tm_far $m.msh tm_far.msh
+	for k in bh ja; do
+		if [ $k = bh ]; then ex="bh = 2 100 0.1|bh = 2 1000 0.5|bh = 2 10000 1.0"; n=8; else ex="ja = 2 1.6e6 1100 1.6e-3 400 0.2"; n=20; fi
+		tm_mk $m.msh $n "$ex" tm.ofe 0.01; sed '/^region = 77/d' "$WORK/tm.ofe" > "$WORK/tm_p.ofe"; th_run tm_p.ofe; cp "$WORK/ofe_transient.csv" "$WORK/tm_l.csv"
+		tm_mk tm_far.msh $n "$ex" tm.ofe 0.01; th_run tm.ofe
+		grep -q "nonlinear : 0 tetrahedra" "$WORK/ofe.log" || { echo "  $m + a remote pyramid : did not take the mixed-mesh path -> NG"; status=1; }
+		tm_same "$m, $k : a remote pyramid switches the solver, same I(t) and works" tm_l.csv $n 1e-6
+	done
+done
 
 # ---- 3 次元渦電流の過渡解析のゲージ固定と直接解法 (gauge = 1 + direct = 1、1〜7 次) ----
 #
@@ -7663,15 +8083,6 @@ case "$res" in NG*) status=1 ;; esac
 grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^analysis/{print "ja = 2 1.6e6 1100 1.6e-3 400 0.2"} {print}' > "$WORK/ajax_fd.ofe"
 th_reject "ja with analysis A in the frequency domain" ajax_fd.ofe "needs transient"
 cp "$SRC/bar_prismtet.ofe" "$SRC/bar_prismtet.msh" "$WORK/"
-# (1 次の六面体・角柱だけの格子は [A + bh transient] の (g) で解く。四面体を含む 1 次の格子の角柱は弾く)
-grep -v '^#' "$SRC/bar_prismtet.ofe" | awk '/^frequency/{next} /^analysis/{print "transient = 2e-4 5"; print "ja = 2 1.6e6 1100 1.6e-3 400 0.2"} {print}' > "$WORK/ajax_pt.ofe"
-if (cd "$WORK" && "$OFE" -n 2 ajax_pt.ofe > /dev/null 2>&1); then
-	echo "  ja on prisms with A + transient : not rejected -> NG"; status=1
-elif grep -q "needs tetrahedra for the nonlinear material, or a mesh of hexahedra / prisms only" "$WORK/ofe.log"; then
-	echo "  ja on prisms of a first-order prism + tetrahedron mesh with A + transient : rejected -> OK"
-else
-	echo "  ja on prisms of a first-order prism + tetrahedron mesh with A + transient : rejected for a different reason -> NG"; status=1
-fi
 
 # ---- 3 次元渦電流の過渡解析 + B-H 曲線 (analysis = A + transient + bh、四面体) ----
 #
@@ -7716,8 +8127,6 @@ nfp=$(awk '/fixed-point iterations =/ { print $(NF - 2) }' "$WORK/ofe.log")
 res=$(awk -v a="${nfp:-0}" -v b="${nfp0:-0}" 'BEGIN { printf "%s", ((a > 0) && (b > 0) && (a <= 1.2 * b + 5)) ? "OK" : "NG" }')
 echo "  B-H curve, rigidly rotated mesh : fixed-point iterations = ${nfp:-none} (axis-aligned ${nfp0:-none}, at most 1.2x + 5) -> $res"
 case "$res" in NG*) status=1 ;; esac
-grep -v '^#' "$SRC/bar_eddy.ofe" | awk '/^frequency/{next} /^analysis/{print "transient = 2e-4 5"; print "bh = 2 X 100 0.5"; print "bh = 2 Y 100 0.5"; print "bh = 2 Z 100 0.5"} {print}' > "$WORK/abhx_ax.ofe"
-th_reject "per-axis bh curves with A + transient" abhx_ax.ofe "isotropic bh curves only"
 # (d) 10 節点四面体 (bar_tet2c.msh = mkmesh.py bar -nx 8 -ny 1 -nz 8 を gmsh が 2 次に) : 2 次の Nedelec で
 #     **積分点ごとの状態** (eddy3d_p2.c の p2nl_*)。同じ検査を同じ形で:
 #     直線の B-H 曲線 / ほぼ線形の J-A == 線形の μr = 50 (1 刻み 2 回)、準静的な正弦波の B-H の和と J-A の損が

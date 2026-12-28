@@ -428,6 +428,9 @@ static struct {
 	// 高次の四面体の曲がった面は、辺を各 2p 分割の折れ線で近似した境界 (周回積分は境界だけで決まる)
 	// 高次の四面体では遮蔽物も曲がった面 (各面を (2p)² 枚の三角形に割ったもの、ocv [9 nocc]) で、
 	// 線分は曲がった面の中心どうし。自分と相手の面の三角形は除く (okey は面の頂点の昇順の 3 つ組)
+	// ε(T) (radiationtemptable / T を含む radiationexpr) : f は形態係数、epsb は温度の倍率を掛ける前の ε、
+	// pos は式を引く位置 (係数を引いたのと同じ点)。放射度の行列は rx_update が今の温度の ε で作り直す
+	double *f, *epsb, *pos;
 	int *fid, *nv;
 	double *pv, *nrm, *ctr;			// [3 RX_MAXV n] / [3n] / [3n]
 	int nocc;
@@ -550,6 +553,7 @@ static double surf_faces_grid(crs_t *B, double *g, const double *t, const double
 						}
 						RX.lo[(fid * 3) + a] = lo;
 						RX.hi[(fid * 3) + a] = hi;
+						RX.pos[(fid * 3) + a] = (lo + hi) / 2;
 					}
 				}
 				continue;
@@ -874,6 +878,59 @@ static double surf_face_ho(crs_t *B, double *g, const double *t, int rad, int f,
 }
 
 
+// 相互放射の面 fi の熱流 q = Q_ii σT⁴ + c_i と接線
+static void rx_q(int fi, double tg, double *qv, double *dq, int *bad)
+{
+	const double tk = tg + KELVIN;
+	if (tk <= 0) *bad = 1;
+	*qv = (RX.qii[fi] * STEFAN * tk * tk * tk * tk) + RX.c[fi];
+	*dq = 4 * RX.qii[fi] * STEFAN * tk * tk * tk;
+}
+
+
+// 断面 2 次元の高次の三角形の露出辺 f (曲がっていてよい、単位長あたり) : 要素の形状関数を辺に制限し、p + 2 点の Gauss で
+// 対流・輻射・h(T) を組む (接線・右辺・熱の評価点は同じ)
+static double surf_edge_ho(crs_t *B, double *g, const double *t, int rad, int f,
+	double hc, double ta, int *bad)
+{
+	const int32_t *cn = &TFace[f * 4];
+	double gp[GL_NMAX], gw[GL_NMAX], me[TRI_NMAX][TRI_NMAX], ge[TRI_NMAX], qsum = 0;
+	int32_t nd[TRI_NMAX];
+	const int nq = TetOrder + 2;
+	int nen = 0;
+	gauss01_pub(nq, gp, gw);
+	memset(me, 0, sizeof(me));
+	memset(ge, 0, sizeof(ge));
+	for (int q = 0; q < nq; q++) {
+		double nv[TRI_NMAX], jac;
+		nen = tri_edge_point(TFaceEl[f], cn[0], cn[1], gp[q], nd, nv, &jac);
+		if (nen == 0) { *bad = 1; return 0; }
+		const double w = gw[q] * jac;
+		double tg = 0, qv, dq;
+		if (t) {
+			for (int a = 0; a < nen; a++) tg += nv[a] * t[nd[a]];
+		}
+		if (!rad) { qv = hc * (tg - ta); dq = hc; }
+		else if ((rad == 1) && RX.on && (RX.fid[f] >= 0)) rx_q(RX.fid[f], tg, &qv, &dq, bad);
+		else { surf_q(rad, hc, ta, tg, &qv, &dq, bad); surf_q_expr(rad, hc, tg, &qv, &dq); }
+		if (rad || t) qsum += w * qv;
+		for (int a = 0; a < nen; a++) {
+			ge[a] += w * (rad ? ((dq * tg) - qv) : (hc * ta)) * nv[a];
+			for (int b = 0; b < nen; b++) me[a][b] += w * dq * nv[a] * nv[b];
+		}
+	}
+	for (int a = 0; a < nen; a++) {
+		if (g) g[nd[a]] += ge[a];
+		for (int b = 0; B && (b < nen); b++) {
+			if (me[a][b] == 0) continue;
+			const int64_t pos = crs_find_tri(B, nd[a], nd[b]);
+			if (pos >= 0) B->val[pos] += me[a][b];
+		}
+	}
+	return qsum;
+}
+
+
 // surf_faces_grid の四面体版 (露出面は tet_faces_build で作った三角形)。
 // 対流の面の質量は h A (1 + δ_ij) / 12、右辺は h T_amb A / 3、熱は
 // h A (3 節点の平均 - T_amb) (いずれも 1 次の三角形で厳密)。
@@ -908,6 +965,10 @@ static double surf_faces_tet(crs_t *B, double *g, const double *t, int rad, int 
 			if ((bc == NULL) || (bc->c <= 0)) continue;
 			nface++;
 			const double hc = bc->c, ta = bc->t;
+			if (TetOrder >= 2) {
+				qsum += surf_edge_ho(B, g, t, rad, f, hc, ta, &bad);
+				continue;
+			}
 			const double dx = Xp[nd[1]] - Xp[nd[0]], dy = Yp[nd[1]] - Yp[nd[0]];
 			const double dz = Zp[nd[1]] - Zp[nd[0]];
 			const double len = sqrt((dx * dx) + (dy * dy) + (dz * dz));
@@ -926,7 +987,8 @@ static double surf_faces_tet(crs_t *B, double *g, const double *t, int rad, int 
 					const double tg = (nn[0] * t[nd[0]]) + (nn[1] * t[nd[1]]);
 					const double w = len / 2;
 					double qv, dq;
-					surf_q(rad, hc, ta, tg, &qv, &dq, &bad); surf_q_expr(rad, hc, tg, &qv, &dq);
+					if ((rad == 1) && RX.on && (RX.fid[f] >= 0)) rx_q(RX.fid[f], tg, &qv, &dq, &bad);
+					else { surf_q(rad, hc, ta, tg, &qv, &dq, &bad); surf_q_expr(rad, hc, tg, &qv, &dq); }
 					qsum += w * qv;
 					for (int m = 0; m < 2; m++) {
 						ge[m] += w * (dq * tg - qv) * nn[m];
@@ -1275,6 +1337,7 @@ static void rx_free(void)
 {
 	free(RX.fid); free(RX.nv); free(RX.pv); free(RX.nrm); free(RX.ctr);
 	free(RX.ocv); free(RX.okey); free(RX.fkey); free(RX.spx);
+	free(RX.f); free(RX.epsb); free(RX.pos);
 	free(RX.d); free(RX.sg); free(RX.row); free(RX.lo); free(RX.hi);
 	free(RX.area); free(RX.eps); free(RX.tr);
 	free(RX.qii); free(RX.c); free(RX.e); free(RX.q); free(RX.q0); free(RX.finf);
@@ -1295,6 +1358,7 @@ static int rx_build(FILE *fp_log, const double *kcell)
 	RX.d = (int *)malloc(((size_t)n + 1) * sizeof(int));
 	RX.sg = (int *)malloc(((size_t)n + 1) * sizeof(int));
 	RX.row = (int *)malloc(((size_t)n + 1) * sizeof(int));
+	RX.pos = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
 	RX.lo = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
 	RX.hi = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
 	RX.area = (double *)malloc(((size_t)n + 1) * sizeof(double));
@@ -1335,6 +1399,43 @@ static int rx_build(FILE *fp_log, const double *kcell)
 
 // 形態係数 f (n x n、F_ij) から F∞ と放射度の行列 Q, q0 を作る (構造格子・非構造格子で共通)。
 // f は解放する
+// 今の ε (RX.eps) の放射度の行列 Q と q0 を作る (f : 形態係数)
+static int rx_radiosity(FILE *fp_log, const double *f)
+{
+	const int n = RX.n;
+	// M = I - diag(1-ε) F、右辺 [diag(ε) | (1-ε) F∞ E∞]
+	double *m = (double *)malloc(((size_t)n * n + 1) * sizeof(double));
+	double *rhs = (double *)malloc(((size_t)n * (n + 1) + 1) * sizeof(double));
+	for (int i = 0; i < n; i++) {
+		const double einf = STEFAN * pow(RX.tr[i] + KELVIN, 4);
+		for (int j = 0; j < n; j++) {
+			m[(i * n) + j] = ((i == j) ? 1 : 0) - ((1 - RX.eps[i]) * f[(i * n) + j]);
+			rhs[(i * (n + 1)) + j] = ((i == j) ? RX.eps[i] : 0);
+		}
+		rhs[(i * (n + 1)) + n] = (1 - RX.eps[i]) * RX.finf[i] * einf;
+	}
+	if (rx_solve(n, m, rhs, n + 1)) {
+		fprintf(fp_log, "*** radiation exchange : the radiosity system is singular\n");
+		free(m); free(rhs);
+		return 1;
+	}
+	// Q = (I - F) X、q0 = (I - F) y - F∞ E∞
+	for (int i = 0; i < n; i++) {
+		const double einf = STEFAN * pow(RX.tr[i] + KELVIN, 4);
+		for (int j = 0; j <= n; j++) {
+			double v = rhs[(i * (n + 1)) + j];
+			for (int k = 0; k < n; k++) v -= f[(i * n) + k] * rhs[(k * (n + 1)) + j];
+			if (j < n) RX.q[(i * n) + j] = v;
+			else       RX.q0[i] = v - (RX.finf[i] * einf);
+		}
+		RX.qii[i] = RX.q[(i * n) + i];
+		RX.c[i] = RX.q0[i];
+	}
+	free(m); free(rhs);
+	return 0;
+}
+
+
 static int rx_finish(FILE *fp_log, double *f, int nvis)
 {
 	const int n = RX.n;
@@ -1375,37 +1476,36 @@ static int rx_finish(FILE *fp_log, double *f, int nvis)
 			"(curved faces; refine the mesh or raise the element order)\n", amax - 1);
 	}
 
-	// M = I - diag(1-ε) F、右辺 [diag(ε) | (1-ε) F∞ E∞]
-	double *m = (double *)malloc(((size_t)n * n + 1) * sizeof(double));
-	double *rhs = (double *)malloc(((size_t)n * (n + 1) + 1) * sizeof(double));
-	for (int i = 0; i < n; i++) {
-		const double einf = STEFAN * pow(RX.tr[i] + KELVIN, 4);
-		for (int j = 0; j < n; j++) {
-			m[(i * n) + j] = ((i == j) ? 1 : 0) - ((1 - RX.eps[i]) * f[(i * n) + j]);
-			rhs[(i * (n + 1)) + j] = ((i == j) ? RX.eps[i] : 0);
-		}
-		rhs[(i * (n + 1)) + n] = (1 - RX.eps[i]) * RX.finf[i] * einf;
-	}
-	if (rx_solve(n, m, rhs, n + 1)) {
-		fprintf(fp_log, "*** radiation exchange : the radiosity system is singular\n");
-		free(f); free(m); free(rhs);
+	if (rx_radiosity(fp_log, f)) {
+		free(f);
 		return 1;
 	}
-	// Q = (I - F) X、q0 = (I - F) y - F∞ E∞
-	for (int i = 0; i < n; i++) {
-		const double einf = STEFAN * pow(RX.tr[i] + KELVIN, 4);
-		for (int j = 0; j <= n; j++) {
-			double v = rhs[(i * (n + 1)) + j];
-			for (int k = 0; k < n; k++) v -= f[(i * n) + k] * rhs[(k * (n + 1)) + j];
-			if (j < n) RX.q[(i * n) + j] = v;
-			else       RX.q0[i] = v - (RX.finf[i] * einf);
-		}
-		RX.qii[i] = RX.q[(i * n) + i];
-		RX.c[i] = RX.q0[i];
+	if ((RadTabN > 0) || ExprT[1]) {
+		RX.f = f;
+		RX.epsb = (double *)malloc(((size_t)n + 1) * sizeof(double));
+		memcpy(RX.epsb, RX.eps, (size_t)n * sizeof(double));
+		fprintf(fp_log, "  radiation exchange : the emissivity depends on the temperature "
+			"(one value per face, the radiosity matrix is rebuilt in every iteration)\n");
 	}
-	free(f); free(m); free(rhs);
+	else free(f);
 	RX.on = 1;
 	return 0;
+}
+
+
+// 面 i の ε(T)。放射度は面ごとに一様なので、温度も面に 1 つ (σT⁴ の平均に対応する T) で引く
+static double rx_eps_t(int i)
+{
+	const double tc = pow(RX.e[i] / STEFAN, 0.25) - KELVIN;
+	double v = RX.epsb[i], sl;
+	if (RadTabN > 0) v *= tab_eval(RadTabN, RadTabT, RadTabF, tc, &sl);
+	if (ExprT[1]) v *= expr_eval_t(&ExprF[1], RX.pos[i * 3], RX.pos[(i * 3) + 1], RX.pos[(i * 3) + 2], tc, &sl);
+	if (!((v >= 0) && (v <= 1))) {
+		// 反復の途中の行き過ぎた温度では範囲に丸めて続ける (0 にすると熱の逃げ道が無くなって発散する。収束した解で残れば入力エラー)
+		ExprBadT[1]++;
+		v = ((v > 1) ? 1 : 0);
+	}
+	return v;
 }
 
 
@@ -1694,6 +1794,7 @@ static int rx_build_tet(FILE *fp_log)
 	RX.nv = (int *)malloc(((size_t)n + 1) * sizeof(int));
 	RX.pv = (double *)malloc(((size_t)n * 3 * RX_MAXV + 1) * sizeof(double));
 	RX.nrm = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
+	RX.pos = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
 	RX.ctr = (double *)malloc(((size_t)n * 3 + 1) * sizeof(double));
 	RX.fkey = (int32_t *)malloc(((size_t)n * 4 + 1) * sizeof(int32_t));
 	RX.row = (int *)malloc(((size_t)n + 1) * sizeof(int));
@@ -1828,6 +1929,7 @@ static int rx_build_tet(FILE *fp_log)
 		}
 		int row = 0;
 		const surfbc_t *bc = surf_bc(1, c0[0], c0[1], c0[2], &row);
+		for (int a = 0; a < 3; a++) RX.pos[(i * 3) + a] = c0[a];
 		RX.row[i] = row;
 		RX.eps[i] = bc->c;
 		RX.tr[i] = bc->t;
@@ -1947,6 +2049,157 @@ static int rx_build_tet(FILE *fp_log)
 }
 
 
+static double seg_dist(const double *p, const double *q)
+{
+	const double x = p[0] - q[0], y = p[1] - q[1], z = p[2] - q[2];
+	return sqrt((x * x) + (y * y) + (z * z));
+}
+
+
+// 線分 a, b (sp : 端点 2 つと法線) の L_a F_ab。向き合わないか遮られていれば 0
+static double rx_strings(const double *sp, int nseg, int a, int b)
+{
+	const double *p = &sp[(size_t)a * 9], *q = &sp[(size_t)b * 9];
+	double d[3], m[3], fa = 0, fb = 0, dd = 0;
+	for (int c = 0; c < 3; c++) {
+		m[c] = (p[c] + p[3 + c]) / 2;
+		d[c] = ((q[c] + q[3 + c]) / 2) - m[c];
+		fa += p[6 + c] * d[c];
+		fb -= q[6 + c] * d[c];
+		dd += d[c] * d[c];
+	}
+	const double ftol = 1e-9 * sqrt(dd);		// 同一直線上の線分を丸めで「見える」にしない (3 次元と同じ)
+	if ((fa <= ftol) || (fb <= ftol)) return 0;
+	for (int k = 0; k < nseg; k++) {
+		if ((k == a) || (k == b)) continue;
+		// m + s d = g0 + t e を面内で解く (法線 n = g[6..8] との内積で s、e との内積で t)
+		const double *g = &sp[(size_t)k * 9];
+		double nd = 0, nm = 0, et = 0, ee = 0;
+		for (int c = 0; c < 3; c++) {
+			nd += g[6 + c] * d[c];
+			nm += g[6 + c] * (g[c] - m[c]);
+		}
+		if (fabs(nd) <= ftol) continue;
+		const double s = nm / nd;
+		if ((s <= 1e-9) || (s >= 1 - 1e-9)) continue;
+		for (int c = 0; c < 3; c++) {
+			const double e = g[3 + c] - g[c];
+			et += e * (m[c] + (s * d[c]) - g[c]);
+			ee += e * e;
+		}
+		const double t = et / ee;
+		if ((t >= -1e-9) && (t <= 1 + 1e-9)) return 0;
+	}
+	// 交差する糸の組は長い方 (端の並びの向きに依らない)
+	const double s1 = seg_dist(p, q) + seg_dist(&p[3], &q[3]), s2 = seg_dist(p, &q[3]) + seg_dist(&p[3], q);
+	return fabs(s1 - s2) / 2;
+}
+
+
+/*
+断面 2 次元 (単位長あたり) の相互放射。紙面に垂直に無限に長い面の形態係数は**交差糸法**の閉形式
+	L_i F_ij = (|ad| + |bc| − |ac| − |bd|) / 2     (i の端が a, b、j の端が c, d、向き合う端が a-c / b-d)
+で書ける。曲がった辺は 4p 個の線分に割り、向き合う (両方の法線の側にある) 線分の対の和をとる : 凸の辺は互いに見える
+部分だけが入り、凹の辺は自分を見る (F_ii。隣り合う線分も端を共有した交差糸法で厳密なので、閉じた空洞の行和は厳密に 1)。
+遮蔽は 3 次元と同じく線分の中点どうしを結んで判定する。面積は折れ線の長さ
+*/
+static int rx_build_2d(FILE *fp_log)
+{
+	memset(&RX, 0, sizeof(RX));
+	RX.fid = (int *)malloc(((size_t)TFaceN + 1) * sizeof(int));
+	int n = 0;
+	for (int f = 0; f < TFaceN; f++) {
+		const int32_t *nd = &TFace[f * 4];
+		const surfbc_t *bc = surf_bc(1, (Xp[nd[0]] + Xp[nd[1]]) / 2, (Yp[nd[0]] + Yp[nd[1]]) / 2, (Zp[nd[0]] + Zp[nd[1]]) / 2, NULL);
+		RX.fid[f] = (((bc != NULL) && (bc->c > 0)) ? n++ : -1);
+	}
+	if (n > RX_MAXFACE) {
+		fprintf(fp_log, "*** radiation exchange : %d radiating faces exceed the limit %d "
+			"(the view-factor matrix is dense)\n", n, RX_MAXFACE);
+		return 1;
+	}
+	RX.n = n;
+	const size_t s1 = (size_t)n + 1;
+	RX.row = (int *)malloc(s1 * sizeof(int));
+	double **d1[9] = {&RX.area, &RX.eps, &RX.tr, &RX.qii, &RX.c, &RX.e, &RX.q0, &RX.finf, &RX.pos};
+	for (int k = 0; k < 9; k++) *d1[k] = (double *)calloc(s1 * ((k == 8) ? 3 : 1), sizeof(double));
+	RX.q = (double *)malloc(((size_t)n * n + 1) * sizeof(double));
+
+	// 全部の露出辺を線分に割る (遮蔽物にもなる)。法線は要素の外向き
+	const int ns = ((TetOrder >= 2) ? (4 * TetOrder) : 1), nseg = TFaceN * ns;
+	double *sp = (double *)malloc(((size_t)nseg * 9 + 1) * sizeof(double));	// 端点 2 つと法線
+	for (int f = 0; f < TFaceN; f++) {
+		const int32_t *cn = &TFace[f * 4];
+		int32_t en[TRI_NMAX];
+		double nv[TRI_NMAX], jac, tn[3] = {0, 0, 0}, pv[3] = {0, 0, 0};
+		for (int s = 0; s <= ns; s++) {
+			const int ten = tri_edge_point(TFaceEl[f], cn[0], cn[1], (double)s / ns, en, nv, &jac);
+			double x[3] = {0, 0, 0};
+			for (int a = 0; a < ten; a++) {
+				x[0] += nv[a] * Xp[en[a]]; x[1] += nv[a] * Yp[en[a]]; x[2] += nv[a] * Zp[en[a]];
+			}
+			if (s == 0) {
+				for (int l = 0; l < 3; l++) {
+					if ((en[l] == cn[0]) || (en[l] == cn[1])) continue;
+					const double u[3] = {Xp[cn[1]] - x[0], Yp[cn[1]] - x[1], Zp[cn[1]] - x[2]};
+					const double w[3] = {Xp[en[l]] - x[0], Yp[en[l]] - x[1], Zp[en[l]] - x[2]};
+					tn[0] = (u[1] * w[2]) - (u[2] * w[1]);
+					tn[1] = (u[2] * w[0]) - (u[0] * w[2]);
+					tn[2] = (u[0] * w[1]) - (u[1] * w[0]);
+				}
+			}
+			else {
+				double *g = &sp[(((size_t)f * ns) + s - 1) * 9];
+				double t[3], nl = 0;
+				for (int a = 0; a < 3; a++) {
+					g[a] = pv[a]; g[3 + a] = x[a];
+					t[a] = x[a] - pv[a];
+				}
+				// 外向きの法線 t x N (N = (b − a) x (反対側の頂点 − a))。線分ごとに反対側の頂点の側で決めると、薄く曲がった
+				// 要素では端の線分の延長が頂点を越えて裏返る (実測 : 1 周 40 分割の環で先頭の線分だけ)
+				g[6] = (t[1] * tn[2]) - (t[2] * tn[1]);
+				g[7] = (t[2] * tn[0]) - (t[0] * tn[2]);
+				g[8] = (t[0] * tn[1]) - (t[1] * tn[0]);
+				for (int a = 0; a < 3; a++) nl += g[6 + a] * g[6 + a];
+				nl = sqrt(nl);
+				for (int a = 0; a < 3; a++) g[6 + a] /= ((nl > 0) ? nl : 1);
+			}
+			for (int a = 0; a < 3; a++) pv[a] = x[a];
+		}
+		const int i = RX.fid[f];
+		if (i < 0) continue;
+		const double c0[3] = {(Xp[cn[0]] + Xp[cn[1]]) / 2, (Yp[cn[0]] + Yp[cn[1]]) / 2, (Zp[cn[0]] + Zp[cn[1]]) / 2};
+		int row = 0;
+		const surfbc_t *bc = surf_bc(1, c0[0], c0[1], c0[2], &row);
+		RX.row[i] = row;
+		RX.eps[i] = bc->c;
+		RX.tr[i] = bc->t;
+		for (int a = 0; a < 3; a++) RX.pos[(i * 3) + a] = c0[a];
+		for (int s = 0; s < ns; s++) {
+			const double *g = &sp[(((size_t)f * ns) + s) * 9];
+			RX.area[i] += sqrt(((g[3] - g[0]) * (g[3] - g[0])) + ((g[4] - g[1]) * (g[4] - g[1])) + ((g[5] - g[2]) * (g[5] - g[2])));
+		}
+	}
+	double *f = (double *)calloc((size_t)n * n + 1, sizeof(double));
+	int nvis = 0;
+	for (int a = 0; a < nseg; a++) {
+		const int i = RX.fid[a / ns];
+		if (i < 0) continue;
+		for (int b = a + 1; b < nseg; b++) {
+			const int j = RX.fid[b / ns];
+			if (j < 0) continue;
+			const double aif = rx_strings(sp, nseg, a, b);
+			if (aif <= 0) continue;
+			f[(i * n) + j] += aif / RX.area[i];
+			f[(j * n) + i] += aif / RX.area[j];
+			nvis++;
+		}
+	}
+	free(sp);
+	return rx_finish(fp_log, f, nvis);
+}
+
+
 // 非構造格子の面の平均の σT⁴ (輻射と同じ積分点 : 三角形の 3 点、四角形の 2x2 Gauss)
 static void rx_emean_tet(const double *tn)
 {
@@ -1956,7 +2209,22 @@ static void rx_emean_tet(const double *tn)
 		if (i < 0) continue;
 		const int32_t *nd = &TFace[f * 4];
 		double es = 0, ws = 0;
-		if (TetOrder >= 2) {
+		if (nd[2] < 0) {
+			// 断面 2 次元の辺 : 熱と同じ Gauss 点 (1 次は 2 点、高次は p + 2 点)
+			double gq[GL_NMAX], gw[GL_NMAX];
+			const int nq = ((TetOrder >= 2) ? (TetOrder + 2) : 2);
+			gauss01_pub(nq, gq, gw);
+			for (int q = 0; q < nq; q++) {
+				double nv[TRI_NMAX], jac, tg = 0;
+				int32_t en[TRI_NMAX];
+				const int ten = tri_edge_point(TFaceEl[f], nd[0], nd[1], gq[q], en, nv, &jac);
+				for (int a = 0; a < ten; a++) tg += nv[a] * tn[en[a]];
+				const double tk = tg + KELVIN;
+				es += gw[q] * jac * STEFAN * tk * tk * tk * tk;
+				ws += gw[q] * jac;
+			}
+		}
+		else if (TetOrder >= 2) {
 			// 高次の要素の曲がった面 : 面の媒介変数の積分点 (p + 2 点) で
 			const int e = TFaceEl[f];
 			const int k = ((nd[3] < 0) ? 3 : 4);
@@ -2024,6 +2292,15 @@ static void rx_update(const double *tn, const double *kcell)
 	const int n = RX.n;
 	if (MeshMode) rx_emean_tet(tn);
 	else          surf_faces_grid(NULL, NULL, tn, kcell, 5, NULL);
+	if (RX.f != NULL) {
+		int ch = 0;
+		for (int i = 0; i < n; i++) {
+			const double v = rx_eps_t(i);
+			ch |= (v != RX.eps[i]);
+			RX.eps[i] = v;
+		}
+		if (ch) (void)rx_radiosity(stderr, RX.f);	// ε <= 1 と F の行和 <= 1 なので特異にならない
+	}
 	for (int i = 0; i < n; i++) {
 		double v = RX.q0[i];
 		for (int j = 0; j < n; j++) {
@@ -2127,13 +2404,29 @@ static double gen_mean(int e, const double *tn, double *vol)
 }
 
 
-// 断面 2 次元 (1 次三角形) : 剛性 K_ij = c S ∇λ_i・∇λ_j、質量 M_ij = c S (1 + δ_ij)/12
+// 断面 2 次元の三角形。1 次 : 剛性 K_ij = c S ∇λ_i・∇λ_j、質量 M_ij = c S (1 + δ_ij)/12
 static void tri2d_assemble(crs_t *A, const double *coef, int mass)
 {
 	crs_zero(A);
 	for (int e = 0; e < NTri; e++) {
 		const double c = coef[e];
 		if (c <= 0) continue;
+		if (TetOrder >= 2) {
+			// 高次の三角形 : F の剛性・質量と同じ積分点
+			for (int q = 0; q < tri_ja_nip(); q++) {
+				int32_t nh[TRI_NMAX];
+				double nv[TRI_NMAX], gh[TRI_NMAX][2], w;
+				const int nen = tri_sip(e, q, nh, nv, gh, &w);
+				if (nen == 0) break;
+				for (int l = 0; l < nen; l++) {
+					for (int m = 0; m < nen; m++) {
+						const int64_t p = crs_find_tri(A, nh[l], nh[m]);
+						if (p >= 0) A->val[p] += c * w * (mass ? (nv[l] * nv[m]) : ((gh[l][0] * gh[m][0]) + (gh[l][1] * gh[m][1])));
+					}
+				}
+			}
+			continue;
+		}
 		const int32_t *nd = &Tri[e * 3];
 		double g[3][2], area;
 		if (tri_grad(nd, g, &area)) continue;
@@ -2416,6 +2709,23 @@ static double th_celltemp(const double *tn, const double *kcell, double *tcell)
 		for (int e = 0; e < NTri; e++) {
 			if (kcell[e] <= 0) continue;
 			double t = 0;
+			if (TetOrder >= 2) {
+				// 高次 : 積分点での面積平均。最高温度は全節点から
+				double ws = 0;
+				for (int q = 0; q < tri_ja_nip(); q++) {
+					int32_t nh[TRI_NMAX];
+					double nv[TRI_NMAX], gh[TRI_NMAX][2], w;
+					const int nen = tri_sip(e, q, nh, nv, gh, &w);
+					if (nen == 0) break;
+					ws += w;
+					for (int l = 0; l < nen; l++) {
+						t += w * nv[l] * tn[nh[l]];
+						if ((q == 0) && (tn[nh[l]] > tmax)) tmax = tn[nh[l]];
+					}
+				}
+				tcell[e] = ((ws > 0) ? (t / ws) : 0);
+				continue;
+			}
 			for (int l = 0; l < 3; l++) {
 				const double tl = tn[Tri[(e * 3) + l]];
 				t += tl / 3;
@@ -2956,19 +3266,16 @@ int solve_thermal(FILE *fp_log, double *gport, double *xport)
 
 	fprintf(fp_log, "\n=== electro-thermal analysis ===\n");
 	// 非構造格子は 1 次の 3 次元要素 (四面体・六面体・角柱・ピラミッド、混在可)、高次の四面体、
-	// 2 次の六面体・角柱 (いずれも DC、相互放射なし)。それ以外は黙って誤答にせず入力エラー
-	// 断面 2 次元は交流の発熱 (F) の 1 次三角形だけ (F は断面 2 次元でしか解けない)
-	if (MeshMode && (MeshDim == 2) && (Analysis & ANALYSIS_F) && (TetOrder < 2)) {
-		if (RadExchange) {
-			fprintf(fp_log, "*** radiationexchange is not implemented on a 2-D cross-section mesh\n");
-			return 1;
-		}
+	// 高次の六面体・角柱。それ以外は黙って誤答にせず入力エラー
+	// 断面 2 次元は交流の発熱 (F) の三角形 (1〜7 次) だけ (F は断面 2 次元でしか解けない)
+	if (MeshMode && (MeshDim == 2) && (Analysis & ANALYSIS_F)) {
+		// 相互放射も断面 2 次元の形態係数 (rx_build_2d) で解く
 	}
 	else if ((Analysis & ANALYSIS_F) || (MeshMode && ((MeshDim != 3)
 	         || ((TetOrder >= 2) && ((Analysis & ANALYSIS_A) && !p2tet && !prtet))))) {
 		if (Analysis & ANALYSIS_F) {
 			fprintf(fp_log, "*** AC heating with analysis F (thermal + F) needs a 2-D cross-section "
-				"mesh of 3-node triangles\n");
+				"mesh of triangles\n");
 			return 1;
 		}
 		fprintf(fp_log, "*** thermal on an unstructured mesh supports first-order 3-D elements "
@@ -3049,7 +3356,9 @@ int solve_thermal(FILE *fp_log, double *gport, double *xport)
 		memset(nc2d, -1, (size_t)n * sizeof(signed char));
 		for (int e = 0; e < NTri; e++) {
 			if (TriCond[e] < 0) continue;
-			for (int l = 0; l < 3; l++) nc2d[Tri[(e * 3) + l]] = TriCond[e];
+			int32_t nh[TRI_NMAX];
+			const int nen = tri_nodes(e, nh);
+			for (int l = 0; l < nen; l++) nc2d[nh[l]] = TriCond[e];
 		}
 		ThNodeCond = nc2d;
 	}
@@ -3139,7 +3448,7 @@ int solve_thermal(FILE *fp_log, double *gport, double *xport)
 	}
 	// 面どうしの相互放射 : 形態係数と放射度の行列を一度だけ作る
 	memset(&RX, 0, sizeof(RX));
-	if (!ierr && RadExchange && (RadEps > 0)) ierr = (MeshMode ? rx_build_tet(fp_log) : rx_build(fp_log, kcell));
+	if (!ierr && RadExchange && (RadEps > 0)) ierr = (MeshMode ? ((MeshDim == 2) ? rx_build_2d(fp_log) : rx_build_tet(fp_log)) : rx_build(fp_log, kcell));
 	// 輻射は温度に依るので、反復ごとに伝導 + 対流の行列 (b0) に接線を足し直す
 	const int64_t nnz = B.rowptr[n];
 	double *b0 = NULL;

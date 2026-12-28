@@ -764,6 +764,13 @@ static void edge_piola_point(const int32_t *nd, int nedge, int kind,
 }
 
 
+// ピラミッドの立方体座標の積分点 (u, v に 3 点、ζ に 4 点)
+static const double PYR_G3[3] = {-0.7745966692414834, 0.0, 0.7745966692414834};
+static const double PYR_W3[3] = {5.0 / 9, 8.0 / 9, 5.0 / 9};
+static const double PYR_G4[4] = {0.0694318442029737, 0.3300094782075719, 0.6699905217924281, 0.9305681557970263};
+static const double PYR_W4[4] = {0.1739274225687269, 0.3260725774312731, 0.3260725774312731, 0.1739274225687269};
+
+
 // 要素 e の回転回転行列 se と質量行列 te (種別で分岐。四面体は閉形式のまま)
 void edge_elem_matrices(int e, const double nu[6], double sig,
 	double se[12][12], double te[12][12])
@@ -803,16 +810,12 @@ void edge_elem_matrices(int e, const double nu[6], double sig,
 	if (kind == MESHELEM_PYR) {
 		// 立方体座標 (u, v ∈ [-1,1]、ζ ∈ [0,1]) の 3 x 3 x 4 点 Gauss、ξ = u q、η = v q、重み q² (錐の縮み)。
 		// アフィンなピラミッドでは被積分関数が立方体座標の多項式 (u, v は 4 次以下、ζ は 6 次以下) なので厳密
-		static const double g3[3] = {-0.7745966692414834, 0.0, 0.7745966692414834};
-		static const double w3[3] = {5.0 / 9, 8.0 / 9, 5.0 / 9};
-		static const double g4[4] = {0.0694318442029737, 0.3300094782075719, 0.6699905217924281, 0.9305681557970263};
-		static const double w4[4] = {0.1739274225687269, 0.3260725774312731, 0.3260725774312731, 0.1739274225687269};
 		const int32_t *nd = &Pyr[(e - NTet - NHex - NPrism) * 5];
 		for (int i = 0; i < 3; i++) {
 		for (int j = 0; j < 3; j++) {
 		for (int k = 0; k < 4; k++) {
-			const double q = 1 - g4[k];
-			edge_piola_point(nd, 8, MESHELEM_PYR, g3[i] * q, g3[j] * q, g4[k], w3[i] * w3[j] * w4[k] * q * q, nu, sig, se, te);
+			const double q = 1 - PYR_G4[k];
+			edge_piola_point(nd, 8, MESHELEM_PYR, PYR_G3[i] * q, PYR_G3[j] * q, PYR_G4[k], PYR_W3[i] * PYR_W3[j] * PYR_W4[k] * q * q, nu, sig, se, te);
 		}
 		}
 		}
@@ -831,6 +834,72 @@ void edge_elem_matrices(int e, const double nu[6], double sig,
 			}
 		}
 	}
+}
+
+
+// 要素 e の剛性の積分点の数 (四面体は ∇×W が一定なので 1) と、点 q の符号なしの ∇×W・重み (∫dV)。edge_elem_matrices と
+// 同じ点・同じ重み。非線形の材料の状態を積分点ごとに持つ過渡解析 (eddy3d.c) が使う。つぶれた点は 0 を返す
+int edge_elem_nip(int e)
+{
+	const int kind = edge_elem_kind(e);
+	return ((kind == MESHELEM_TET) ? 1 : (kind == MESHELEM_HEX) ? 8 : (kind == MESHELEM_PYR) ? 36 : 6);
+}
+
+
+int edge_elem_curl(int e, int q, double c[12][3], double *w)
+{
+	const int kind = edge_elem_kind(e);
+	const int32_t *nd = edge_elem_nodes(e);
+	const double gp = 1.0 / sqrt(3.0);
+	double x, y, z, wq;
+	*w = 0;
+	for (int k = 0; k < 12; k++) {
+		for (int i = 0; i < 3; i++) c[k][i] = 0;
+	}
+	if (kind == MESHELEM_TET) {
+		double g[4][3], vol;
+		if (tet_grad_pub(nd, g, &vol)) return 0;
+		for (int k = 0; k < 6; k++) {
+			const int a = EDGE_NODE[k][0], b = EDGE_NODE[k][1];
+			c[k][0] = 2 * ((g[a][1] * g[b][2]) - (g[a][2] * g[b][1]));
+			c[k][1] = 2 * ((g[a][2] * g[b][0]) - (g[a][0] * g[b][2]));
+			c[k][2] = 2 * ((g[a][0] * g[b][1]) - (g[a][1] * g[b][0]));
+		}
+		*w = vol;
+		return 1;
+	}
+	if (kind == MESHELEM_HEX) {
+		x = ((q & 4) ? gp : -gp);
+		y = ((q & 2) ? gp : -gp);
+		z = ((q & 1) ? gp : -gp);
+		wq = 1;
+	}
+	else if (kind == MESHELEM_PYR) {
+		const int i = q / 12, j = (q / 4) % 3, k = q % 4;
+		const double s = 1 - PYR_G4[k];
+		x = PYR_G3[i] * s;
+		y = PYR_G3[j] * s;
+		z = PYR_G4[k];
+		wq = PYR_W3[i] * PYR_W3[j] * PYR_W4[k] * s * s;
+	}
+	else {
+		x = ((q / 2) == 1) ? (2.0 / 3) : (1.0 / 6);
+		y = ((q / 2) == 2) ? (2.0 / 3) : (1.0 / 6);
+		z = ((q & 1) ? gp : -gp);
+		wq = 1.0 / 6;
+	}
+	double wr[12][3], cr[12][3], jm[3][3];
+	edge_ref_basis(kind, nd, x, y, z, wr, cr, jm);
+	const double det = edet3(jm);
+	if (det == 0) return 0;
+	const int nedge = edge_elem_nedge(e);
+	for (int k = 0; k < nedge; k++) {
+		for (int i = 0; i < 3; i++) {
+			c[k][i] = ((jm[i][0] * cr[k][0]) + (jm[i][1] * cr[k][1]) + (jm[i][2] * cr[k][2])) / det;
+		}
+	}
+	*w = wq * fabs(det);
+	return 1;
 }
 
 

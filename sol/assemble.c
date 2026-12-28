@@ -368,10 +368,198 @@ static void bh_nu_dnu(const material_t *mt, double b, double *nu, double *dnudb2
 }
 
 
+/*
+線形の (B-H 曲線も J-A も持たない) 異方性の μr (anisomur) か。非線形の材料と並べたとき、Newton・J-A・実効磁気抵抗率の経路は
+要素ごとのスカラーの ν を使うので、これを見ないと黙って mu6[0] の等方性として解かれる (M と F の両方でそうなっていた)
+*/
+int mu_aniso(const material_t *mt)
+{
+	if ((mt->nbh[0] > 0) || mt->ja.on) return 0;
+	return ((mt->mu6[1] != mt->mu6[0]) || (mt->mu6[2] != mt->mu6[0])
+		|| (mt->mu6[3] != 0) || (mt->mu6[4] != 0) || (mt->mu6[5] != 0));
+}
+
+
+// 断面 2 次元の線形の異方性の構成則 : ∇Az = g での (H のかわりの) C g。C は mode 4 のテンソル
+static void mu_aniso_flux(const double c[6], const double g[3], double d[3])
+{
+	d[0] = (c[0] * g[0]) + (c[3] * g[1]) + (c[5] * g[2]);
+	d[1] = (c[3] * g[0]) + (c[1] * g[1]) + (c[4] * g[2]);
+	d[2] = (c[5] * g[0]) + (c[4] * g[1]) + (c[2] * g[2]);
+}
+
+
+int mu_aniso_present(void)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		if (mu_aniso(&Material[m])) return 1;
+	}
+	return 0;
+}
+
+
+// 構造格子のスカラーの J-A の横の磁気抵抗率を max(ν, dh/db) にするか (行列はテンソル JaNu6)。場が厳密に 1 方向で他の材料が等方の
+// 線形なら従来の式のまま (答えも丸めも不変)。θ < 1 は横の丸めを後退 Euler のように減衰させないので、ν < 0 の第 2 象限で
+// 横が育って固定点が 1 回 1.4 倍で発散した (plate_line_ja_eddy を CN にした 94 刻み目、実測)
+int ja_transverse(void)
+{
+	return (bh_present() || mu_aniso_present() || (TransientOn && (TransientTheta < 1)));
+}
+
+
+// 断面 2 次元の B-H 曲線の材料点 : 面内の ∇A = (gp, gq) から d = ν ∇A の形の H (残差 ∫ d・∇N) と、その接線 t = {pp, qq, pq}。
+// 軸ごとの曲線は B_p = ∂A/∂q, B_q = −∂A/∂p で軸ごとに分離する (assemble_newton と同じ式)
+static void bh_point2(const material_t *mt, int ip, int iq, double gp, double gq, double d[2], double t[3])
+{
+	if (mu_aniso(mt)) {
+		// 線形の異方性 (anisomur) : ∇Az の基底の一定のテンソル
+		static const int off[3][3] = {{0, 3, 5}, {3, 1, 4}, {5, 4, 2}};
+		double c[6];
+		material_coef_pub((int)(mt - Material), 4, c);
+		t[0] = c[ip];
+		t[1] = c[iq];
+		t[2] = c[off[ip][iq]];
+		d[0] = (t[0] * gp) + (t[2] * gq);
+		d[1] = (t[2] * gp) + (t[1] * gq);
+		return;
+	}
+	if (mt->bhaniso) {
+		double hp, dhp, hq, dhq;
+		bh_h_dh(mt, ip, fabs(gq), &hp, &dhp);
+		bh_h_dh(mt, iq, fabs(gp), &hq, &dhq);
+		d[0] = ((gp < 0) ? -hq : hq);
+		d[1] = ((gq < 0) ? -hp : hp);
+		t[0] = dhq;
+		t[1] = dhp;
+		t[2] = 0;
+		return;
+	}
+	double nu, dnu;
+	bh_nu_dnu(mt, sqrt((gp * gp) + (gq * gq)), &nu, &dnu);
+	d[0] = nu * gp;
+	d[1] = nu * gq;
+	t[0] = nu + (2 * dnu * gp * gp);
+	t[1] = nu + (2 * dnu * gq * gq);
+	t[2] = 2 * dnu * gp * gq;
+}
+
+
+// 面内の ∇A = (gp, gq) での |H| (tline の次の 2 軸の順)
+double bh_h_grad(const material_t *mt, double gp, double gq)
+{
+	const int it = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+	double d[2], t[3];
+	bh_point2(mt, (it + 1) % 3, (it + 2) % 3, gp, gq, d, t);
+	return sqrt((d[0] * d[0]) + (d[1] * d[1]));
+}
+
+
+// B-H 曲線の材料があるか
+int bh_present(void)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		if (Material[m].nbh[0] > 0) return 1;
+	}
+	return 0;
+}
+
+
 // 公開版 (3 次元渦電流の過渡解析が四面体の B に使う)
 void bh_nu_dnu_pub(const material_t *mt, double b, double *nu, double *dnudb2)
 {
 	bh_nu_dnu(mt, b, nu, dnudb2);
+}
+
+
+/*
+渦電流 (F / A) の B-H 曲線の ν を持つ状態の成分の数。1 = 等方性の ν だけ (従来どおり)、3 = 軸ごとの ν (bh に軸を付けた
+材料がある)。構造格子・三角形の F は線形の材料の ν も同じ配列で持つので、線形の異方性の μr があるときも 3 にする
+(1 のままだと面内の異方性が黙って mu6[0] の等方性になる)
+*/
+int bh_axes(int linear_too)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		const material_t *mt = &Material[m];
+		if ((mt->nbh[0] > 0) && mt->bhaniso) return 3;
+		if (linear_too && mu_aniso(mt)) return 3;
+	}
+	return 1;
+}
+
+
+// 反復の最初の ν (初期透磁率)。nu[nax]
+void bh_eff_init(const material_t *mt, int nax, double *nu)
+{
+	for (int d = 0; d < nax; d++) nu[d] = bh_nu(mt, (mt->bhaniso ? d : 0), 0);
+}
+
+
+/*
+実効磁気抵抗率の更新の 1 段 (F / A と交流の発熱で共有)。複素振幅 B = bre + j bim から H を独立変数にした
+ν = |H| / B(|H|) を作り、Anderson 加速の入力 y = ln ν と残差 f に入れる。戻り値は max |Δν| / ν。
+軸ごとの曲線は軸 d の波高値 |B_d| と曲線 d だけで決める (M の Newton と同じ、軸どうしは独立の構成則)
+*/
+double bh_eff_update(const material_t *mt, int nax, const double bre[3], const double bim[3], const double *nu,
+	double *y, double *f)
+{
+	double dmax = 0;
+	if (nax == 3 && mt->bhaniso) {
+		for (int d = 0; d < 3; d++) {
+			const double hm = nu[d] * sqrt((bre[d] * bre[d]) + (bim[d] * bim[d]));
+			const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, d, hm)) : bh_nu(mt, d, 0));
+			const double dn = fabs(nun - nu[d]) / nun;
+			if (dn > dmax) dmax = dn;
+			y[d] = log(nu[d]);
+			f[d] = log(nun) - y[d];
+		}
+		return dmax;
+	}
+	const double b2 = (bre[0] * bre[0]) + (bre[1] * bre[1]) + (bre[2] * bre[2])
+		+ (bim[0] * bim[0]) + (bim[1] * bim[1]) + (bim[2] * bim[2]);
+	const double hm = nu[0] * sqrt(b2);
+	const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, 0, hm)) : bh_nu(mt, 0, 0));
+	for (int d = 0; d < nax; d++) {
+		y[d] = log(nu[d]);
+		f[d] = log(nun) - y[d];
+	}
+	return fabs(nun - nu[0]) / nun;
+}
+
+
+// 状態 nu[nax] を対角テンソル (0=xx 1=yy 2=zz) にする
+void bh_eff_nu6(int nax, const double *nu, double nu6[6])
+{
+	for (int d = 0; d < 3; d++) nu6[d] = nu[(nax == 3) ? d : 0];
+	nu6[3] = nu6[4] = nu6[5] = 0;
+}
+
+
+/*
+時間領域の B-H 曲線 (履歴なし) : H = ν B と厳密なヤコビアン dH/dB (6 成分 xx yy zz xy yz zx)。等方性は ν I + 2 (dν/dB²) B Bᵀ、
+軸ごとの曲線は軸どうしが独立なので対角の dH_d/dB_d だけ
+*/
+void bh_h_vec3(const material_t *mt, const double bv[3], double hv[3], double nu6[6])
+{
+	if (mt->bhaniso) {
+		for (int d = 0; d < 3; d++) {
+			const double ba = fabs(bv[d]);
+			double h = 0, dh = mt->bh_h[d][0] / mt->bh_b[d][0];
+			if (ba > 0) bh_h_dh(mt, d, ba, &h, &dh);
+			hv[d] = ((bv[d] < 0) ? -h : h);
+			nu6[d] = dh;
+		}
+		nu6[3] = nu6[4] = nu6[5] = 0;
+		return;
+	}
+	double nu, dn;
+	bh_nu_dnu(mt, sqrt((bv[0] * bv[0]) + (bv[1] * bv[1]) + (bv[2] * bv[2])), &nu, &dn);
+	for (int c = 0; c < 3; c++) hv[c] = nu * bv[c];
+	nu6[0] = nu + (2 * dn * bv[0] * bv[0]);
+	nu6[1] = nu + (2 * dn * bv[1] * bv[1]);
+	nu6[2] = nu + (2 * dn * bv[2] * bv[2]);
+	nu6[3] = 2 * dn * bv[0] * bv[1];
+	nu6[4] = 2 * dn * bv[1] * bv[2];
+	nu6[5] = 2 * dn * bv[2] * bv[0];
 }
 
 // 公開版 (断面 2 次元の三角形の格子の Newton が軸ごとの曲線に使う)
@@ -1316,7 +1504,7 @@ double ja_linear_energy(const double *az)
 	for (int k = 0; k < Nz; k++) {
 		const int64_t c = ((int64_t)i * Ny + j) * Nz + k;
 		const material_t *mt = &Material[CellMaterial[c]];
-		if (mt->ja.on) continue;
+		if (mt->ja.on || (mt->nbh[0] > 0)) continue;		// B-H 曲線は bh_work_step
 		const double dx = Xn[i + 1] - Xn[i], dy = Yn[j + 1] - Yn[j], dz = Zn[k + 1] - Zn[k];
 		const double detj = (dx * dy * dz) / 8;
 		const double rx = 2 / dx, ry = 2 / dy, rz = 2 / dz;
@@ -1332,7 +1520,76 @@ double ja_linear_energy(const double *az)
 				gr[1] += a[l] * sj * (1 + (sk * zta)) * (1 + (si * xi )) / 8 * ry;
 				gr[2] += a[l] * sk * (1 + (si * xi )) * (1 + (sj * eta)) / 8 * rz;
 			}
+			if (mu_aniso(mt)) {
+				double cm[6], d3[3];
+				material_coef_pub(CellMaterial[c], 4, cm);
+				mu_aniso_flux(cm, gr, d3);
+				wsum += 0.5 * ((d3[0] * gr[0]) + (d3[1] * gr[1]) + (d3[2] * gr[2])) * detj;
+				continue;
+			}
 			wsum += 0.5 * nu * ((gr[0] * gr[0]) + (gr[1] * gr[1]) + (gr[2] * gr[2])) * detj;
+		}
+	}
+	}
+	}
+	return wsum;
+}
+
+
+// B-H 曲線の材料の 1 刻みの磁気の仕事 ∫ ½ (H0 + H1)・(B1 − B0) dV (J-A の仕事と同じ台形則。端子の仕事の台形則と
+// Galerkin の残差 0 の分だけで一致する)。az0, az1 は刻みの始めと終わりの Az
+double bh_work_step(const double *az0, const double *az1)
+{
+	const int it = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+	const int ip = (it + 1) % 3, iq = (it + 2) % 3;
+	const double gq = 1 / sqrt(3.0);
+	double wsum = 0;
+	if (MeshMode && (MeshDim == 2)) {
+		for (int e = 0; e < NTri; e++) {
+			const material_t *mt = &Material[TriMat[e]];
+			if (mt->ja.on || (mt->nbh[0] <= 0)) continue;
+			for (int qp = 0; qp < tri_ja_nip(); qp++) {
+				int32_t nd[TRI_NMAX];
+				double gn[TRI_NMAX][2], w, pos[2], g0[2] = {0, 0}, g1[2] = {0, 0}, d0[2], d1[2], t[3];
+				const int nen = tri_ja_ip(e, qp, nd, gn, &w, pos);
+				if (nen == 0) break;
+				for (int l = 0; l < nen; l++) {
+					for (int d = 0; d < 2; d++) {
+						g0[d] += az0[nd[l]] * gn[l][d];
+						g1[d] += az1[nd[l]] * gn[l][d];
+					}
+				}
+				bh_point2(mt, ip, iq, g0[0], g0[1], d0, t);
+				bh_point2(mt, ip, iq, g1[0], g1[1], d1, t);
+				wsum += w * 0.5 * (((d0[0] + d1[0]) * (g1[0] - g0[0])) + ((d0[1] + d1[1]) * (g1[1] - g0[1])));
+			}
+		}
+		return wsum;
+	}
+	for (int i = 0; i < Nx; i++) {
+	for (int j = 0; j < Ny; j++) {
+	for (int k = 0; k < Nz; k++) {
+		const int64_t c = ((int64_t)i * Ny + j) * Nz + k;
+		const material_t *mt = &Material[CellMaterial[c]];
+		if (mt->ja.on || (mt->nbh[0] <= 0)) continue;
+		const double h[3] = {Xn[i + 1] - Xn[i], Yn[j + 1] - Yn[j], Zn[k + 1] - Zn[k]};
+		for (int g = 0; g < 8; g++) {
+			const double xi[3] = {(LI(g) ? gq : -gq), (LJ(g) ? gq : -gq), (LK(g) ? gq : -gq)};
+			double g0[3] = {0, 0, 0}, g1[3] = {0, 0, 0}, d0[2], d1[2], t[3];
+			for (int l = 0; l < 8; l++) {
+				const int64_t nd = node_index(i + LI(l), j + LJ(l), k + LK(l));
+				const double sg[3] = {(LI(l) ? 1.0 : -1.0), (LJ(l) ? 1.0 : -1.0), (LK(l) ? 1.0 : -1.0)};
+				for (int d = 0; d < 3; d++) {
+					const int d1x = (d + 1) % 3, d2x = (d + 2) % 3;
+					const double dn = sg[d] * (1 + (sg[d1x] * xi[d1x])) * (1 + (sg[d2x] * xi[d2x])) / (4 * h[d]);
+					g0[d] += az0[nd] * dn;
+					g1[d] += az1[nd] * dn;
+				}
+			}
+			bh_point2(mt, ip, iq, g0[ip], g0[iq], d0, t);
+			bh_point2(mt, ip, iq, g1[ip], g1[iq], d1, t);
+			wsum += (h[0] * h[1] * h[2] / 8) * 0.5
+			      * (((d0[0] + d1[0]) * (g1[ip] - g0[ip])) + ((d0[1] + d1[1]) * (g1[iq] - g0[iq])));
 		}
 	}
 	}
@@ -1380,6 +1637,7 @@ void assemble_ja(const double *az, double *res, double *nucell)
 	}
 	const double gp = 1 / sqrt(3.0);
 	const int64_t nnode = num_node();
+	const int mixed = (ja_transverse() && !JaVector);
 
 	memset(res, 0, (size_t)nnode * sizeof(double));
 
@@ -1488,6 +1746,43 @@ void assemble_ja(const double *az, double *res, double *nucell)
 				// ν = H/B は第 2 象限で負になる (残差側だけで使う)
 				nu  = ((fabs(bs) > 1e-12) ? (h / bs) : dhdb);
 				nud = dhdb;
+				if (mixed) {
+					// B-H 曲線の材料と混ぜたときは横の磁気抵抗率を max(ν, dh/db) にする (三角形の assemble_ja_tri と同じ理由)。
+					// 割線の ν のままだと H ≈ 0 で横の剛性が 0 になり、Newton の途中の丸めが横に育って 1 回 0.83 倍でしか
+					// 収束しなかった (実測 58 回、これで 21 回)。J-A だけの問題は場が 1 方向で必要が無いので従来の式のまま
+					const double *dg = (haved ? dir : &JaDn[id * 3]);
+					const double nt = ((nu > dhdb) ? nu : dhdb);
+					for (int d = 0; d < 3; d++) {
+						ten[d] += nt + ((dhdb - nt) * dg[d] * dg[d]);
+						ten[3 + d] += (dhdb - nt) * dg[d] * dg[(d + 1) % 3];
+					}
+					for (int l = 0; l < 8; l++) {
+						double u = 0;
+						for (int d = 0; d < 3; d++) u += dn[l][d] * ((h * dg[d]) + (nt * (gr[d] - (bs * dg[d]))));
+						re[l] += u * detj;
+					}
+					nusum += nud;
+					continue;
+				}
+			}
+			else if (mt->nbh[0] > 0) {
+				// B-H 曲線 (履歴なし)。行列は assemble_ja_matrix が厳密なヤコビアンで組む
+				const int it = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+				const int ip = (it + 1) % 3, iq = (it + 2) % 3;
+				double d[2], t[3];
+				bh_point2(mt, ip, iq, gr[ip], gr[iq], d, t);
+				for (int l = 0; l < 8; l++) re[l] += ((d[0] * dn[l][ip]) + (d[1] * dn[l][iq])) * detj;
+				nusum += (t[0] + t[1]) / 2;
+				continue;
+			}
+			else if (mu_aniso(mt)) {
+				double cm[6], d3[3];
+				material_coef_pub(CellMaterial[c], 4, cm);
+				mu_aniso_flux(cm, gr, d3);
+				for (int l = 0; l < 8; l++) re[l] += ((d3[0] * dn[l][0]) + (d3[1] * dn[l][1]) + (d3[2] * dn[l][2])) * detj;
+				for (int d = 0; d < 6; d++) ten[d] += cm[d];
+				nusum += (cm[0] + cm[1] + cm[2]) / 3;
+				continue;
 			}
 			else {
 				nu = nud = 1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
@@ -1503,7 +1798,7 @@ void assemble_ja(const double *az, double *res, double *nucell)
 		nucell[c] = nusum / 8;
 		if (JaNu6 != NULL) {
 			// ベクトル J-A の行列のテンソル。J-A でないセルは等方の ν
-			for (int d = 0; d < 6; d++) JaNu6[(c * 6) + d] = ((mt->ja.on) ? (ten[d] / 8) : ((d < 3) ? (nusum / 8) : 0));
+			for (int d = 0; d < 6; d++) JaNu6[(c * 6) + d] = ((mt->ja.on || mu_aniso(mt)) ? (ten[d] / 8) : ((d < 3) ? (nusum / 8) : 0));
 		}
 		for (int l = 0; l < 8; l++) {
 			res[nd[l]] += re[l];
@@ -1585,6 +1880,21 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 			double nu, tpp = 0, tqq = 0, tpq = 0, tnu = 0, h0 = 0, bsv = 0, hd[2] = {0, 0};
 			int aniso = 0, hperp = 0;
 			for (int d = 0; d < 6; d++) ten[d] = 0;
+			if (!mt->ja.on && ((mt->nbh[0] > 0) || mu_aniso(mt))) {
+				// B-H 曲線 (履歴なし) と線形の異方性 : 残差と厳密なヤコビアン
+				double d2[2], t[3];
+				bh_point2(mt, ip, iq, gr[0], gr[1], d2, t);
+				for (int l = 0; l < nen; l++) re[l] += ((d2[0] * gn[l][0]) + (d2[1] * gn[l][1])) * w;
+				ten[ip] = t[0];
+				ten[iq] = t[1];
+				ten[it] = nud = (t[0] + t[1]) / 2;
+				ten[ja_off(ip, iq)] = t[2];
+				nus += nud * w;
+				wsum += w;
+				for (int d = 0; d < 6; d++) tens[d] += ten[d] * w;
+				for (int d = 0; d < 6; d++) JqTen[((((int64_t)e * nip) + qp) * 6) + d] = ten[d];
+				continue;
+			}
 			if (mt->ja.on) {
 				const int64_t id = ((int64_t)e * stride) + qp;
 				double *dir = &JaD[id * 3];
@@ -1691,10 +2001,12 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 static double ja_linear_energy_tri(const double *az)
 {
 	const int nip = tri_ja_nip();
+	const int it = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
+	const int ip = (it + 1) % 3, iq = (it + 2) % 3;
 	double wsum = 0;
 	for (int e = 0; e < NTri; e++) {
 		const material_t *mt = &Material[TriMat[e]];
-		if (mt->ja.on) continue;
+		if (mt->ja.on || (mt->nbh[0] > 0)) continue;
 		const double nu = 1 / (MU0 * mt->mu6[0] * temp_factor(mt, 1));
 		for (int qp = 0; qp < nip; qp++) {
 			int32_t nd[TRI_NMAX];
@@ -1703,6 +2015,12 @@ static double ja_linear_energy_tri(const double *az)
 			if (nen == 0) break;
 			double gr[2] = {0, 0};
 			for (int l = 0; l < nen; l++) { gr[0] += az[nd[l]] * gn[l][0]; gr[1] += az[nd[l]] * gn[l][1]; }
+			if (mu_aniso(mt)) {
+				double d2[2], t[3];
+				bh_point2(mt, ip, iq, gr[0], gr[1], d2, t);
+				wsum += 0.5 * ((d2[0] * gr[0]) + (d2[1] * gr[1])) * w;
+				continue;
+			}
 			wsum += 0.5 * nu * ((gr[0] * gr[0]) + (gr[1] * gr[1])) * w;
 		}
 	}
@@ -1717,7 +2035,8 @@ static double ja_linear_energy_tri(const double *az)
 //
 // ν を Gauss 点毎に評価するので R と J が整合し、2 次収束する。
 // 線形材料では dν/dB^2 = 0 なので J = K(ν)、R = K(ν)A に退化する。
-void assemble_newton(crs_t *J, const double *az, double *res)
+// nucell != NULL なら J-A のセルの行列は assemble_ja が書いた微分磁気抵抗率 (JaNu6 があればテンソル) で組む (assemble_ja_matrix)
+static void newton_core(crs_t *J, const double *az, double *res, const double *nucell)
 {
 	const double gp = 1 / sqrt(3.0);
 	const int64_t nnode = num_node();
@@ -1756,6 +2075,9 @@ void assemble_newton(crs_t *J, const double *az, double *res)
 		const int it = ((Tline == 'X') ? 0 : (Tline == 'Y') ? 1 : 2);
 		const int ip = (it + 1) % 3;
 		const int iq = (it + 2) % 3;
+		const int lina = mu_aniso(mt);
+		double cm[6] = {0, 0, 0, 0, 0, 0};
+		if (lina) material_coef_pub(CellMaterial[c], 4, cm);
 
 		for (int g = 0; g < 8; g++) {
 			const double xi  = (LI(g) ? +gp : -gp);
@@ -1777,6 +2099,37 @@ void assemble_newton(crs_t *J, const double *az, double *res)
 				gr[0] += a[l] * dn[l][0];
 				gr[1] += a[l] * dn[l][1];
 				gr[2] += a[l] * dn[l][2];
+			}
+
+			if (mt->ja.on && (nucell != NULL)) {
+				double t6[6] = {nucell[c], nucell[c], nucell[c], 0, 0, 0};
+				if (JaNu6 != NULL) {
+					for (int d = 0; d < 6; d++) t6[d] = JaNu6[(c * 6) + d];
+				}
+				for (int l = 0; l < 8; l++) {
+					const double f0 = (t6[0] * dn[l][0]) + (t6[3] * dn[l][1]) + (t6[5] * dn[l][2]);
+					const double f1 = (t6[3] * dn[l][0]) + (t6[1] * dn[l][1]) + (t6[4] * dn[l][2]);
+					const double f2 = (t6[5] * dn[l][0]) + (t6[4] * dn[l][1]) + (t6[2] * dn[l][2]);
+					for (int m = 0; m < 8; m++) {
+						je[l][m] += ((f0 * dn[m][0]) + (f1 * dn[m][1]) + (f2 * dn[m][2])) * detj;
+					}
+				}
+				continue;
+			}
+
+			if (lina) {
+				// 線形の異方性 (anisomur) : 一定のテンソル
+				double d3[3];
+				mu_aniso_flux(cm, gr, d3);
+				for (int l = 0; l < 8; l++) {
+					double f3[3];
+					mu_aniso_flux(cm, dn[l], f3);
+					re[l] += ((d3[0] * dn[l][0]) + (d3[1] * dn[l][1]) + (d3[2] * dn[l][2])) * detj;
+					for (int m = 0; m < 8; m++) {
+						je[l][m] += ((f3[0] * dn[m][0]) + (f3[1] * dn[m][1]) + (f3[2] * dn[m][2])) * detj;
+					}
+				}
+				continue;
 			}
 
 			if (aniso) {
@@ -1838,6 +2191,31 @@ void assemble_newton(crs_t *J, const double *az, double *res)
 	}
 	}
 	}
+}
+
+
+void assemble_newton(crs_t *J, const double *az, double *res)
+{
+	newton_core(J, az, res, NULL);
+}
+
+
+// assemble_ja のあとに呼ぶ、固定点反復の行列 (J-A は微分磁気抵抗率、B-H 曲線は厳密なヤコビアン、他は線形の ν)。
+// B-H 曲線の無い問題では従来の行列そのもの
+void assemble_ja_matrix(crs_t *A, const double *az, const double *nucell)
+{
+	if (MeshMode && (MeshDim == 2)) {
+		assemble_ja_tri_matrix(A);		// 積分点ごとのテンソル (スカラーの J-A の保磁力の近くは横を割線の ν)
+		return;
+	}
+	if (bh_present()) {
+		double *w = (double *)malloc((size_t)num_node() * sizeof(double));
+		newton_core(A, az, w, nucell);
+		free(w);
+		return;
+	}
+	if (JaNu6 != NULL) assemble_nu6(A, JaNu6);
+	else               assemble_nu(A, nucell);
 }
 
 

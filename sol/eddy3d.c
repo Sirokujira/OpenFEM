@@ -224,6 +224,7 @@ static void assemble_eddy3d_sig(crs_t *Kr, crs_t *Ki, double omega, const double
 
 	const int ne = NEdge;
 	const int nelem = edge_elem_count();
+	const int nax = ((nuelem != NULL) ? bh_axes(0) : 1);		// 3 なら要素ごとに軸ごとの ν (nuelem[e * 3 + d])
 
 	for (int e = 0; e < nelem; e++) {
 		const int m = edge_elem_mat(e);
@@ -233,8 +234,7 @@ static void assemble_eddy3d_sig(crs_t *Kr, crs_t *Ki, double omega, const double
 		double nu[6];
 		material_coef_pub(m, 3, nu);			// ν = (μ0 μ~)^-1
 		if ((nuelem != NULL) && (Material[m].nbh[0] > 0)) {
-			nu[0] = nu[1] = nu[2] = nuelem[e];
-			nu[3] = nu[4] = nu[5] = 0;
+			bh_eff_nu6(nax, &nuelem[(int64_t)e * nax], nu);
 		}
 		const double sig = ((sigelem != NULL) ? sigelem[e] : Material[m].sigma);
 
@@ -690,20 +690,24 @@ int solve_eddy3d(FILE *fp_log)
 	for (int m = 0; m < NMaterial; m++) {
 		if (Material[m].nbh[0] > 0) nlf = 1;
 	}
+	const int nax = bh_axes(0);
+	const int64_t nst = (int64_t)nelem * nax;
 	double *nuelem = NULL, *aay = NULL, *aaf = NULL, *aayp = NULL, *aafp = NULL;
 	double *aady = NULL, *aadf = NULL;
 	int aan = 0;
 	if (nlf) {
-		nuelem = (double *)malloc((size_t)nelem * sizeof(double));
-		aay  = (double *)malloc((size_t)nelem * sizeof(double));
-		aaf  = (double *)malloc((size_t)nelem * sizeof(double));
-		aayp = (double *)malloc((size_t)nelem * sizeof(double));
-		aafp = (double *)malloc((size_t)nelem * sizeof(double));
-		aady = (double *)malloc((size_t)nelem * AAM3 * sizeof(double));
-		aadf = (double *)malloc((size_t)nelem * AAM3 * sizeof(double));
+		nuelem = (double *)malloc((size_t)nst * sizeof(double));
+		aay  = (double *)malloc((size_t)nst * sizeof(double));
+		aaf  = (double *)malloc((size_t)nst * sizeof(double));
+		aayp = (double *)malloc((size_t)nst * sizeof(double));
+		aafp = (double *)malloc((size_t)nst * sizeof(double));
+		aady = (double *)malloc((size_t)nst * AAM3 * sizeof(double));
+		aadf = (double *)malloc((size_t)nst * AAM3 * sizeof(double));
 		for (int e = 0; e < nelem; e++) {
 			const material_t *mt = &Material[edge_elem_mat(e)];
-			nuelem[e] = ((mt->nbh[0] > 0) ? bh_nu(mt, 0, 0) : 0);
+			double *v = &nuelem[(int64_t)e * nax];
+			if (mt->nbh[0] > 0) bh_eff_init(mt, nax, v);
+			else for (int d = 0; d < nax; d++) v[d] = 0;
 		}
 	}
 	assemble_eddy3d(&Kr, &Ki, omega, nuelem);
@@ -882,23 +886,18 @@ int solve_eddy3d(FILE *fp_log)
 	for (int e = 0; e < nelem; e++) {
 		const material_t *mt = &Material[edge_elem_mat(e)];
 		if (mt->nbh[0] <= 0) {
-			aay[e] = aaf[e] = 0;
+			for (int d = 0; d < nax; d++) aay[(e * nax) + d] = aaf[(e * nax) + d] = 0;
 			continue;
 		}
 		double bre[3], bim[3];
 		elem_bfield(e, ur, ui, bre, bim);
-		const double b2 = (bre[0] * bre[0]) + (bre[1] * bre[1]) + (bre[2] * bre[2])
-			+ (bim[0] * bim[0]) + (bim[1] * bim[1]) + (bim[2] * bim[2]);
-		const double hm = nuelem[e] * sqrt(b2);
-		const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, 0, hm)) : bh_nu(mt, 0, 0));
-		const double dn = fabs(nun - nuelem[e]) / nun;
+		const double dn = bh_eff_update(mt, nax, bre, bim, &nuelem[e * nax], &aay[e * nax], &aaf[e * nax]);
 		if (dn > dmax) dmax = dn;
-		aay[e] = log(nuelem[e]);
-		aaf[e] = log(nun) - aay[e];
 	}
-	anderson_step(nelem, aay, aaf, aayp, aafp, aady, aadf, AAM3, &aan, NlRelax);
+	anderson_step(nst, aay, aaf, aayp, aafp, aady, aadf, AAM3, &aan, NlRelax);
 	for (int e = 0; e < nelem; e++) {
-		if (Material[edge_elem_mat(e)].nbh[0] > 0) nuelem[e] = exp(aay[e]);
+		if (Material[edge_elem_mat(e)].nbh[0] <= 0) continue;
+		for (int d = 0; d < nax; d++) nuelem[(e * nax) + d] = exp(aay[(e * nax) + d]);
 	}
 	{
 		const double y2 = (yr[0] * yr[0]) + (yi[0] * yi[0]);
@@ -1124,8 +1123,8 @@ static double ed_wave(double t)
 
 
 /*
-ヒステリシス (ja) の 3 次元過渡解析。J-A の材料の要素は**1 次四面体**に限る (∇×W が要素内で一定なので
-B と J-A の状態が要素に 1 つ)。各刻みは静磁場の過渡解析と同じ固定点反復:
+ヒステリシス (ja) の 3 次元過渡解析 (1 次の格子、種別の混在とピラミッドも)。B と J-A の状態は**剛性の積分点ごと**に持ち、
+積分点を 1 つの要素とみなして並べる (四面体は ∇×W が要素内で一定なので 1 点)。各刻みは静磁場の過渡解析と同じ固定点反復:
 
 	F(x) = K_l x − M [A^n; 0] + Σ_e V_e H_e(B_e)・c_k   (K_l は J-A の要素の S を除いた行列)
 	(K_l + S(N_e)) δ = −F,   N_e = dH/dB の対称部分 (テンソル、正定値)
@@ -1137,63 +1136,66 @@ J-A は常に 3 成分のベクトル J-A (ja_eval_vec3。場が 1 方向なら�
 不連続になり、固定点が 1e-7〜1e-6 の残差で停滞した (実測)。ベクトル J-A は滑らかなので停滞しない。
 */
 typedef struct {
-	int nj;				// 非線形 (J-A / B-H) の四面体の数
+	int nj;				// 非線形 (J-A / B-H) の要素の積分点の数 (四面体は 1、六面体 8、角柱 6、ピラミッド 36)
+	int *ned;			// [nj] 辺の数
 	int *el;			// [nj] 要素番号
-	int32_t *ed;		// [nj*6] 辺 (全体番号)
-	double *vol;		// [nj]
-	double *cv;			// [nj*18] 符号込みの ∇×W_k (k = 0..5)
+	int32_t *ed;		// [nj*ED_JW] 辺 (全体番号)
+	double *vol;		// [nj] 積分点の重み (四面体は体積)
+	double *cv;			// [nj*3*ED_JW] 符号込みの ∇×W_k
 	double *b, *h, *m, *d;		// [nj*3] 確定済みの状態 (d は最初に磁化した向き)
 	double *bn, *hn, *mn, *dn;	// [nj*3] 反復中
+	double *b0;			// θ 法 (θ < 1) の刻みの始めの B (後退 Euler なら NULL で b と同じ)
 	double *nu6;		// [nj*6] 行列の傾き
 } ed_ja_t;
+#define ED_JW (12)			// 1 次の要素の辺の最大数 (六面体)
 
 
 static int ed_ja_open(ed_ja_t *J, FILE *fp_log)
 {
 	const int nelem = edge_elem_count();
-	int nj = 0;
+	int nj = 0, cnt[4] = {0, 0, 0, 0};
 	for (int e = 0; e < nelem; e++) {
 		if (!ed_nonlin(edge_elem_mat(e))) continue;
-		if (edge_elem_kind(e) != MESHELEM_TET) {
-			fprintf(fp_log, "*** hysteresis (ja) / bh with analysis A + transient on a first-order mesh needs tetrahedra "
-				"for the nonlinear material, or a mesh of hexahedra / prisms only (no tetrahedra)\n");
-			return 1;
-		}
-		nj++;
+		const int kind = edge_elem_kind(e);
+		cnt[(kind == MESHELEM_TET) ? 0 : (kind == MESHELEM_HEX) ? 1 : (kind == MESHELEM_PYR) ? 3 : 2]++;
+		nj += edge_elem_nip(e);
 	}
 	J->nj = nj;
 	const size_t s1 = (size_t)(nj > 0 ? nj : 1);
 	J->el = (int *)malloc(s1 * sizeof(int));
-	J->ed = (int32_t *)malloc(s1 * 6 * sizeof(int32_t));
+	J->ned = (int *)malloc(s1 * sizeof(int));
+	J->ed = (int32_t *)malloc(s1 * ED_JW * sizeof(int32_t));
 	J->vol = (double *)malloc(s1 * sizeof(double));
-	J->cv = (double *)malloc(s1 * 18 * sizeof(double));
+	J->cv = (double *)malloc(s1 * 3 * ED_JW * sizeof(double));
 	double **v3[8] = {&J->b, &J->h, &J->m, &J->d, &J->bn, &J->hn, &J->mn, &J->dn};
 	for (int q = 0; q < 8; q++) *v3[q] = (double *)calloc(s1 * 3, sizeof(double));
+	J->b0 = ((TransientTheta < 1) ? (double *)calloc(s1 * 3, sizeof(double)) : NULL);
 	J->nu6 = (double *)calloc(s1 * 6, sizeof(double));
 	int j = 0;
 	for (int e = 0; e < nelem; e++) {
 		if (!ed_nonlin(edge_elem_mat(e))) continue;
-		double g[4][3], vol;
-		J->el[j] = e;
-		J->vol[j] = 0;
-		for (int q = 0; q < 18; q++) J->cv[(j * 18) + q] = 0;
 		const int32_t *ed = &TetEdge[EdgeOff[e]];
 		const signed char *sg = &TetEdgeSgn[EdgeOff[e]];
-		for (int k = 0; k < 6; k++) J->ed[(j * 6) + k] = ed[k];
-		if (!tet_grad_pub(&Tet[e * 4], g, &vol)) {
-			J->vol[j] = vol;
-			for (int k = 0; k < 6; k++) {
-				const int a = EDGE_NODE3[k][0], c = EDGE_NODE3[k][1];
-				double *cv = &J->cv[(j * 18) + (k * 3)];
-				cv[0] = 2 * sg[k] * ((g[a][1] * g[c][2]) - (g[a][2] * g[c][1]));
-				cv[1] = 2 * sg[k] * ((g[a][2] * g[c][0]) - (g[a][0] * g[c][2]));
-				cv[2] = 2 * sg[k] * ((g[a][0] * g[c][1]) - (g[a][1] * g[c][0]));
+		const int ned = edge_elem_nedge(e), nq = edge_elem_nip(e);
+		for (int q = 0; q < nq; q++, j++) {
+			double c[12][3];
+			J->el[j] = e;
+			J->ned[j] = ned;
+			(void)edge_elem_curl(e, q, c, &J->vol[j]);
+			for (int k = 0; k < ED_JW; k++) {
+				J->ed[(j * ED_JW) + k] = ((k < ned) ? ed[k] : 0);
+				for (int i = 0; i < 3; i++) J->cv[(((j * ED_JW) + k) * 3) + i] = ((k < ned) ? (sg[k] * c[k][i]) : 0);
 			}
 		}
-		j++;
 	}
+	if (nj == cnt[0]) {
 	fprintf(fp_log, "  nonlinear : %d tetrahedra with J-A (vector) / bh (nlsolver = %d %.3e %.3f)\n",
 		nj, NlMaxiter, NlTol, NlRelax);
+	}
+	else {
+		fprintf(fp_log, "  nonlinear : %d tetrahedra, %d hexahedra, %d prisms, %d pyramids (%d points) with J-A (vector) / bh "
+			"(nlsolver = %d %.3e %.3f)\n", cnt[0], cnt[1], cnt[2], cnt[3], nj, NlMaxiter, NlTol, NlRelax);
+	}
 	// 3 成分のベクトル J-A の自己検証 (向きを固定した経路でスカラーの J-A と一致)
 	for (int m = 0; m < NMaterial; m++) {
 		if (!Material[m].ja.on) continue;
@@ -1206,9 +1208,10 @@ static int ed_ja_open(ed_ja_t *J, FILE *fp_log)
 
 static void ed_ja_close(ed_ja_t *J)
 {
-	free(J->el); free(J->ed); free(J->vol); free(J->cv);
+	free(J->el); free(J->ned); free(J->ed); free(J->vol); free(J->cv);
 	free(J->b); free(J->h); free(J->m); free(J->d);
 	free(J->bn); free(J->hn); free(J->mn); free(J->dn);
+	free(J->b0);
 	free(J->nu6);
 }
 
@@ -1227,9 +1230,9 @@ static void ed_ja_eval(ed_ja_t *J, const double *x)
 		const material_t *mt = &Material[edge_elem_mat(J->el[j])];
 		const ja_t *ja = &mt->ja;
 		double bv[3] = {0, 0, 0};
-		for (int k = 0; k < 6; k++) {
-			const double a = x[J->ed[(j * 6) + k]];
-			for (int c = 0; c < 3; c++) bv[c] += a * J->cv[(j * 18) + (k * 3) + c];
+		for (int k = 0; k < J->ned[j]; k++) {
+			const double a = x[J->ed[(j * ED_JW) + k]];
+			for (int c = 0; c < 3; c++) bv[c] += a * J->cv[(((j * ED_JW) + k) * 3) + c];
 		}
 		const double bmag = sqrt((bv[0] * bv[0]) + (bv[1] * bv[1]) + (bv[2] * bv[2]));
 		const double *dir = &J->d[j * 3];
@@ -1241,19 +1244,11 @@ static void ed_ja_eval(ed_ja_t *J, const double *x)
 		if (!ja->on) {
 			// B-H 曲線 (履歴なし) : H = ν(|B|) B、行列は厳密なヤコビアン ν I + 2 (dν/dB²) B Bᵀ
 			// (H(B) が単調なら正定値。M の Newton と同じ rank-1 の補正)
-			double nu, dn;
-			bh_nu_dnu_pub(mt, bmag, &nu, &dn);
+			bh_h_vec3(mt, bv, hv, nu6);
 			for (int c = 0; c < 3; c++) {
-				hv[c] = nu * bv[c];
 				J->mn[(j * 3) + c] = (bv[c] / MU0) - hv[c];
 				J->bn[(j * 3) + c] = bv[c];
 			}
-			nu6[0] = nu + (2 * dn * bv[0] * bv[0]);
-			nu6[1] = nu + (2 * dn * bv[1] * bv[1]);
-			nu6[2] = nu + (2 * dn * bv[2] * bv[2]);
-			nu6[3] = 2 * dn * bv[0] * bv[1];
-			nu6[4] = 2 * dn * bv[1] * bv[2];
-			nu6[5] = 2 * dn * bv[2] * bv[0];
 			continue;
 		}
 		double dref[3] = {1, 0, 0};
@@ -1268,10 +1263,11 @@ static void ed_ja_eval(ed_ja_t *J, const double *x)
 // 刻みの磁気の仕事 Σ V_e H_e・(B_e − B_e^n) (J-A の要素の分)
 static double ed_ja_work(const ed_ja_t *J)
 {
+	const double *b0 = ((J->b0 != NULL) ? J->b0 : J->b);
 	double w = 0;
 	for (int j = 0; j < J->nj; j++) {
 		double s = 0;
-		for (int c = 0; c < 3; c++) s += J->hn[(j * 3) + c] * (J->bn[(j * 3) + c] - J->b[(j * 3) + c]);
+		for (int c = 0; c < 3; c++) s += J->hn[(j * 3) + c] * (J->bn[(j * 3) + c] - b0[(j * 3) + c]);
 		w += J->vol[j] * s;
 	}
 	return w;
@@ -1281,6 +1277,9 @@ static double ed_ja_work(const ed_ja_t *J)
 static void ed_ja_commit(ed_ja_t *J)
 {
 	const int nj = J->nj;
+	if (J->b0 != NULL) {
+		for (int64_t q = 0; q < (int64_t)nj * 3; q++) J->b0[q] += (J->bn[q] - J->b0[q]) / TransientTheta;
+	}
 	memcpy(J->b, J->bn, (size_t)nj * 3 * sizeof(double));
 	memcpy(J->h, J->hn, (size_t)nj * 3 * sizeof(double));
 	memcpy(J->m, J->mn, (size_t)nj * 3 * sizeof(double));
@@ -1302,9 +1301,9 @@ static double ed_ja_resid(const ed_ja_t *J, const crs_t *Kl, const double *rhs, 
 	for (int i = 0; i < n; i++) r[i] = rhs[i] - r[i];
 	for (int j = 0; j < J->nj; j++) {
 		const double *hv = &J->hn[j * 3];
-		for (int k = 0; k < 6; k++) {
-			const double *cv = &J->cv[(j * 18) + (k * 3)];
-			r[J->ed[(j * 6) + k]] -= J->vol[j] * ((hv[0] * cv[0]) + (hv[1] * cv[1]) + (hv[2] * cv[2]));
+		for (int k = 0; k < J->ned[j]; k++) {
+			const double *cv = &J->cv[((j * ED_JW) + k) * 3];
+			r[J->ed[(j * ED_JW) + k]] -= J->vol[j] * ((hv[0] * cv[0]) + (hv[1] * cv[1]) + (hv[2] * cv[2]));
 		}
 	}
 	double s = 0;
@@ -1398,17 +1397,17 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 		memcpy(Kt->val, Kl->val, (size_t)nnz * sizeof(double));
 		for (int j = 0; j < J->nj; j++) {
 			const double *nu = &J->nu6[j * 6];
-			const double *cv = &J->cv[j * 18];
-			for (int k = 0; k < 6; k++) {
+			const double *cv = &J->cv[j * ED_JW * 3];
+			for (int k = 0; k < J->ned[j]; k++) {
 				const double *ck = &cv[k * 3];
 				// ν c_k (対称テンソル xx yy zz xy yz zx)
 				const double nc[3] = {
 					(nu[0] * ck[0]) + (nu[3] * ck[1]) + (nu[5] * ck[2]),
 					(nu[3] * ck[0]) + (nu[1] * ck[1]) + (nu[4] * ck[2]),
 					(nu[5] * ck[0]) + (nu[4] * ck[1]) + (nu[2] * ck[2])};
-				for (int l = 0; l < 6; l++) {
+				for (int l = 0; l < J->ned[j]; l++) {
 					const double *cl = &cv[l * 3];
-					const int64_t p = crs_find_en(Kt, J->ed[(j * 6) + k], J->ed[(j * 6) + l]);
+					const int64_t p = crs_find_en(Kt, J->ed[(j * ED_JW) + k], J->ed[(j * ED_JW) + l]);
 					if (p < 0) continue;		// 分散した行列 (mpisolve = 2) の他の rank の行
 					Kt->val[p] += J->vol[j] * ((nc[0] * cl[0]) + (nc[1] * cl[1]) + (nc[2] * cl[2]));
 				}
@@ -1448,22 +1447,29 @@ static int ed_ja_step(ed_ja_t *J, const crs_t *Kl, crs_t *Kt, const double *rhs,
 int solve_eddy3d_transient(FILE *fp_log)
 {
 	int ierr = 0;
-	fprintf(fp_log, "\n=== 3D eddy current, transient (A-phi, edge elements, backward Euler) ===\n");
-	if (!MeshMode || (NPort != 1)) {
-		fprintf(fp_log, "*** analysis A + transient needs an unstructured mesh and exactly one port\n");
+	fprintf(fp_log, "\n=== 3D eddy current, transient (A-phi, edge elements, %s) ===\n", ((TransientTheta < 1) ? "theta method" : "backward Euler"));
+	if (!MeshMode) {
+		fprintf(fp_log, "*** analysis A + transient needs an unstructured mesh\n");
 		return 1;
 	}
 	edge_build();
 	const int ne = NEdge, nn = NNode, n = ne + nn;
 	const int nelem = edge_elem_count();
-	const double dt = TransientTime / TransientSteps;
+	// θ 法 (transient の 3 つめの値、0.5 = Crank-Nicolson、既定 1 = 後退 Euler) : 中間の値 Â = θ A^{n+1} + (1 − θ) A^n は
+	// 刻み θΔt の後退 Euler と同じ式を満たすので、それを t_n + θΔt の V で解いてから A^{n+1} = A^n + (Â − A^n) / θ に伸ばす。
+	// 刻みの仕事は (A^{n+1} − A^n) = (Â − A^n) / θ なので 1/θ 倍。J-A の履歴は中間の値の列に沿って進める
+	const double th = TransientTheta, dts = TransientTime / TransientSteps;
+	const double dt = dts * th;
 	int hyst = 0;
 	for (int m = 0; m < NMaterial; m++) {
 		if (ed_nonlin(m)) hyst = 1;
 	}
 	fprintf(fp_log, "  nodes = %d, elements = %d, edges = %d, unknowns = %d\n", nn, nelem, ne, n);
 	fprintf(fp_log, "  t_end = %.6e [s], %d steps (dt = %.6e [s]), voltage = %.6e [V]%s\n",
-		TransientTime, TransientSteps, dt, Volt, ((WaveN > 0) ? " x waveform" : " (step)"));
+		TransientTime, TransientSteps, dts, Volt, ((WaveN > 0) ? " x waveform" : " (step)"));
+	if (th < 1) {
+		fprintf(fp_log, "  theta = %.4f : the voltage, the currents and the fields of each row are at t = t_n + theta dt\n", th);
+	}
 
 	crs_t K, M;
 	crs_alloc_edge_node(&K);
@@ -1521,7 +1527,12 @@ int solve_eddy3d_transient(FILE *fp_log)
 	long fptotal = 0;
 
 	FILE *fcsv = mpi_fopen_out("ofe_transient.csv", "w");
-	if (fcsv) fprintf(fcsv, "t [s],V [V],I [A],W_in [J],W_mag [J],W_joule [J],iter\n");
+	if (fcsv && (NPort == 1)) fprintf(fcsv, "t [s],V [V],I [A],W_in [J],W_mag [J],W_joule [J],iter\n");
+	else if (fcsv) {
+		fprintf(fcsv, "driven port,t [s],V [V]");
+		for (int kc = 1; kc <= NPort; kc++) fprintf(fcsv, ",I_%d [A]", kc);
+		fprintf(fcsv, ",W_in [J],W_mag [J],W_joule [J],iter\n");
+	}
 	double win = 0, wmag = 0, wjou = 0;
 	// 場の出力 (fieldout = 1) : 終了時刻の B と J (hdf5 = 1 なら刻みごとのスナップショットも)
 	const int snap = (FieldOut && h5_series_open());
@@ -1534,15 +1545,25 @@ int solve_eddy3d_transient(FILE *fp_log)
 	chol_t LD;
 	memset(&LD, 0, sizeof(LD));
 	if (dir1 && !ierr && solver_direct_open(&LD, &K, fix, fp_log, "a3t")) ierr = 1;
+	// 複数ポート (線形だけ) : ポート jc だけを voltage x waveform で駆動し、他のポートは 0 V (基準導体と同電位) にして全ポートの
+	// 電流を取る。係数行列は同じなので組み立て・分解は共有する
+	for (int jc = 1; (jc <= NPort) && !ierr; jc++) {
+	if (jc > 1) {
+		for (int i = 0; i < n; i++) x[i] = u[i] = 0;
+		win = wmag = wjou = 0;
+	}
+	if (NPort > 1) fprintf(fp_log, "  driven port %d (the other ports at 0 V)\n", jc);
 	for (int st = 1; (st <= TransientSteps) && !ierr; st++) {
-		const double t = st * dt;
+		const double t = ((th < 1) ? ((st - 1 + th) * dts) : (st * dts));
 		const double v = Volt * ed_wave(t);
 		// 右辺 M [A^n; 0] と Dirichlet の持ち上げ
-		for (int i = 0; i < n; i++) xo[i] = ((i < ne) ? x[i] : 0);
+		if ((th >= 1) || (st == 1)) {
+			for (int i = 0; i < n; i++) xo[i] = ((i < ne) ? x[i] : 0);
+		}
 		crs_spmv(&M, xo, rhs, NULL);
 		for (int i = 0; i < n; i++) xd[i] = 0;
 		for (int i = 0; i < nn; i++) {
-			if (fix[ne + i] && cond[i] && (NodeConductor[i] == 1)) xd[ne + i] = dt * v;
+			if (fix[ne + i] && cond[i] && (NodeConductor[i] == jc)) xd[ne + i] = dt * v;
 		}
 		crs_spmv(&K, xd, w1, NULL);
 		for (int i = 0; i < n; i++) b[i] = (fix[i] ? 0 : (rhs[i] - w1[i]));
@@ -1579,10 +1600,14 @@ int solve_eddy3d_transient(FILE *fp_log)
 		}
 		// 端子電流 : 電極の節点の反作用 (K x - M [A^n; 0])
 		crs_spmv(&K, x, w1, NULL);
-		double cur = 0;
-		for (int i = 0; i < nn; i++) {
-			if (fix[ne + i] && cond[i] && (NodeConductor[i] == 1)) cur += w1[ne + i] - rhs[ne + i];
+		double ip[MAXPORT];
+		for (int kc = 1; kc <= NPort; kc++) {
+			ip[kc] = 0;
+			for (int i = 0; i < nn; i++) {
+				if (fix[ne + i] && cond[i] && (NodeConductor[i] == kc)) ip[kc] += w1[ne + i] - rhs[ne + i];
+			}
 		}
+		const double cur = ip[jc];
 		// 仕事 : 端子 V I Δt、Joule zᵀ M z、磁気 (ΔA)ᵀ S A^{n+1} = zᵀ (K - M) x の A 部分
 		for (int i = 0; i < n; i++) z[i] = x[i] - xo[i];
 		double zmz = 0, zkx = 0;
@@ -1594,15 +1619,20 @@ int solve_eddy3d_transient(FILE *fp_log)
 		crs_spmv(&K, x, w1, NULL);
 		for (int i = 0; i < ne; i++) zkx += z[i] * w1[i];
 		if (hyst) zkx += ed_ja_work(&J);
-		win += v * cur * dt;
-		wjou += zmz;
-		wmag += zkx - zmx;
+		win += v * cur * dt / th;
+		wjou += zmz / th;
+		wmag += (zkx - zmx) / th;
 		if (hyst) ed_ja_commit(&J);
-		if (fcsv) fprintf(fcsv, "%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%d\n", t, v, cur, win, wmag, wjou, it);
+		if (fcsv && (NPort == 1)) fprintf(fcsv, "%.8e,%.8e,%.8e,%.8e,%.8e,%.8e,%d\n", t, v, cur, win, wmag, wjou, it);
+		else if (fcsv) {
+			fprintf(fcsv, "%d,%.8e,%.8e", jc, t, v);
+			for (int kc = 1; kc <= NPort; kc++) fprintf(fcsv, ",%.8e", ip[kc]);
+			fprintf(fcsv, ",%.8e,%.8e,%.8e,%d\n", win, wmag, wjou, it);
+		}
 		if ((st == TransientSteps) || ((st % ((TransientSteps >= 20) ? (TransientSteps / 20) : 1)) == 0)) {
 			fprintf(fp_log, "  %6d %13.6e %13.6e %13.6e %6d\n", st, t, v, cur, it);
 		}
-		if (FieldOut && (snap || (st == TransientSteps))) {
+		if (FieldOut && (jc == 1) && (snap || (st == TransientSteps))) {
 			// B = ∇×A^{n+1}、J = -σ(ΔA + ∇χ)/Δt (ed_fields の注釈)
 			for (int i = 0; i < ne; i++) {
 				fr[i] = x[i];
@@ -1619,6 +1649,16 @@ int solve_eddy3d_transient(FILE *fp_log)
 				ierr |= h5_add_field(t);
 			}
 		}
+		// θ 法 : 中間の値から刻みの終わりへ伸ばす (次の刻みの始めの値)。x は中間の値のまま次の反復の初期値にする (J-A の履歴は
+		// 中間の値の列で進むので、伸ばした値から始めると反転の近くで収束しにくい)
+		if (th < 1) {
+			for (int i = 0; i < ne; i++) xo[i] += (x[i] - xo[i]) / th;
+		}
+	}
+	if (NPort > 1) {
+		fprintf(fp_log, "  energy (port %d) : terminals = %.12e, magnetic work = %.12e, joule = %.12e [J] "
+			"(terminals - magnetic - joule = %.3e)\n", jc, win, wmag, wjou, win - wmag - wjou);
+	}
 	}
 	free(fr); free(fi);
 	if (dir1 && !ierr) {
@@ -1634,7 +1674,7 @@ int solve_eddy3d_transient(FILE *fp_log)
 				"jasub = %d)\n", JaHcount, JaSub);
 		}
 	}
-	fprintf(fp_log, "  energy : terminals = %.12e, magnetic work = %.12e, joule = %.12e [J] "
+	if (NPort == 1) fprintf(fp_log, "  energy : terminals = %.12e, magnetic work = %.12e, joule = %.12e [J] "
 		"(terminals - magnetic - joule = %.3e)\n", win, wmag, wjou, win - wmag - wjou);
 	free(x); free(xo); free(xd); free(rhs); free(b); free(w1); free(u); free(z);
 	free(fix); free(wall); free(cond);
@@ -1708,16 +1748,20 @@ int eddy3d_heat_open(FILE *fp_log)
 		if (Material[m].nbh[0] > 0) nlf = 1;
 	}
 	if (nlf) {
-		EH.nuelem = (double *)malloc((size_t)nelem * sizeof(double));
-		EH.aay  = (double *)malloc((size_t)nelem * sizeof(double));
-		EH.aaf  = (double *)malloc((size_t)nelem * sizeof(double));
-		EH.aayp = (double *)malloc((size_t)nelem * sizeof(double));
-		EH.aafp = (double *)malloc((size_t)nelem * sizeof(double));
-		EH.aady = (double *)malloc((size_t)nelem * AAM3 * sizeof(double));
-		EH.aadf = (double *)malloc((size_t)nelem * AAM3 * sizeof(double));
+		const int nax = bh_axes(0);
+		const int64_t nst = (int64_t)nelem * nax;
+		EH.nuelem = (double *)malloc((size_t)nst * sizeof(double));
+		EH.aay  = (double *)malloc((size_t)nst * sizeof(double));
+		EH.aaf  = (double *)malloc((size_t)nst * sizeof(double));
+		EH.aayp = (double *)malloc((size_t)nst * sizeof(double));
+		EH.aafp = (double *)malloc((size_t)nst * sizeof(double));
+		EH.aady = (double *)malloc((size_t)nst * AAM3 * sizeof(double));
+		EH.aadf = (double *)malloc((size_t)nst * AAM3 * sizeof(double));
 		for (int e = 0; e < nelem; e++) {
 			const material_t *mt = &Material[edge_elem_mat(e)];
-			EH.nuelem[e] = ((mt->nbh[0] > 0) ? bh_nu(mt, 0, 0) : 0);
+			double *v = &EH.nuelem[(int64_t)e * nax];
+			if (mt->nbh[0] > 0) bh_eff_init(mt, nax, v);
+			else for (int d = 0; d < nax; d++) v[d] = 0;
 		}
 		fprintf(fp_log, "  nonlinear (B-H) : effective reluctivity at the current amplitude, solved to "
 			"convergence in every thermal iteration (maxiter = %d, tol = %.1e, relax = %.2f); the thermal "
@@ -1737,6 +1781,7 @@ int eddy3d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 	const int n = ne + nn;
 	const int nelem = edge_elem_count();
 	const double omega = EH.omega;
+	const int nax = bh_axes(0);
 	double ir = 0, ii = 0, den = 0;
 	int aan = 0;		// Anderson の履歴は σ(T) が変わるたびに捨てる
 	for (int nlit = 1; ; nlit++) {
@@ -1790,19 +1835,13 @@ int eddy3d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 	for (int e = 0; e < nelem; e++) {
 		const material_t *mt = &Material[edge_elem_mat(e)];
 		if (mt->nbh[0] <= 0) {
-			EH.aay[e] = EH.aaf[e] = 0;
+			for (int d = 0; d < nax; d++) EH.aay[(e * nax) + d] = EH.aaf[(e * nax) + d] = 0;
 			continue;
 		}
 		double bre[3], bim[3];
 		elem_bfield(e, EH.ur, EH.ui, bre, bim);
-		const double b2 = (bre[0] * bre[0]) + (bre[1] * bre[1]) + (bre[2] * bre[2])
-			+ (bim[0] * bim[0]) + (bim[1] * bim[1]) + (bim[2] * bim[2]);
-		const double hm = EH.nuelem[e] * sqrt(b2);
-		const double nun = ((hm > 0) ? (hm / bh_b_of_h(mt, 0, hm)) : bh_nu(mt, 0, 0));
-		const double dn = fabs(nun - EH.nuelem[e]) / nun;
+		const double dn = bh_eff_update(mt, nax, bre, bim, &EH.nuelem[e * nax], &EH.aay[e * nax], &EH.aaf[e * nax]);
 		if (dn > dmax) dmax = dn;
-		EH.aay[e] = log(EH.nuelem[e]);
-		EH.aaf[e] = log(nun) - EH.aay[e];
 	}
 	EH.nlit_total++;
 	if (dmax < NlTol) break;		// いまの ν は収束している (その ν で解いた場で損失を作る)
@@ -1811,9 +1850,10 @@ int eddy3d_heat_solve(FILE *fp_log, const double *sigelem, double cur, double *f
 			"(thermal iteration %d, max dnu/nu = %.3e)\n", NlMaxiter, it, dmax);
 		return 1;
 	}
-	anderson_step(nelem, EH.aay, EH.aaf, EH.aayp, EH.aafp, EH.aady, EH.aadf, AAM3, &aan, NlRelax);
+	anderson_step((int64_t)nelem * nax, EH.aay, EH.aaf, EH.aayp, EH.aafp, EH.aady, EH.aadf, AAM3, &aan, NlRelax);
 	for (int e = 0; e < nelem; e++) {
-		if (Material[edge_elem_mat(e)].nbh[0] > 0) EH.nuelem[e] = exp(EH.aay[e]);
+		if (Material[edge_elem_mat(e)].nbh[0] <= 0) continue;
+		for (int d = 0; d < nax; d++) EH.nuelem[(e * nax) + d] = exp(EH.aay[(e * nax) + d]);
 	}
 	}
 	*zr = Volt * ir / den;
