@@ -490,6 +490,8 @@ EXTERN int HaveC, HaveL, HaveR, HaveM, HaveS, HaveF;	// 各行列が計算済み
 // 鉄損は B の非線形関数なので重ね合わせが効かず、非対角は定義できない
 EXTERN double *Pfemat;			// 鉄損 [W/m] (単位長あたり) または [W]
 EXTERN int HavePfe;
+EXTERN int HaveT;			// 熱連成の定常解の温度がある (周波数掃引の列)
+EXTERN double ThTmax, ThTmean;	// 最高温度・導体の平均温度 [degC]
 EXTERN double TlineLength;		// 伝送線路長 [m] (Tline 指定時)
 
 #ifdef __cplusplus

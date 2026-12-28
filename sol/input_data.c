@@ -194,6 +194,23 @@ int material_freq(void)
 }
 
 
+// 軸ごとの B-H 曲線は 3 軸とも必要 (M / F と、辺要素の A の両方で見る)
+static int bh_axis_check(void)
+{
+	for (int m = 0; m < NMaterial; m++) {
+		if (!Material[m].bhaniso) continue;
+		for (int d = 0; d < 3; d++) {
+			if (Material[m].nbh[d] <= 0) {
+				printf("*** bh : material %d needs a curve for all three axes "
+					"when axes are specified\n", m);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+
 /*
 磁性体の非線形 (B-H) とヒステリシス (J-A) の入力の検査。構造格子と断面 2 次元の三角形の格子 (M / F) の両方で呼ぶ
 (input_data() は非構造格子のとき途中で return するので、そこに置いた検査は三角形の格子に効かない — 単一ポート・
@@ -201,20 +218,11 @@ currentsweep の既定値などが三角形の格子で黙って抜けていた)
 */
 static int mag_nl_checks(void)
 {
+	if (bh_axis_check()) return 1;
 	// 非線形磁性体 (B-H) は重ね合わせが成り立たないので単一ポートに限る
 	int nonlinear = 0;
 	for (int m = 0; m < NMaterial; m++) {
 		if (Material[m].nbh[0] > 0) nonlinear = 1;
-		// 軸毎に与えるときは 3 軸とも必要
-		if (Material[m].bhaniso) {
-			for (int d = 0; d < 3; d++) {
-				if (Material[m].nbh[d] <= 0) {
-					printf("*** bh : material %d needs a curve for all three axes "
-						"when axes are specified\n", m);
-					return 1;
-				}
-			}
-		}
 	}
 	// ヒステリシス (Jiles-Atherton)
 	int hysteresis = 0;
@@ -291,20 +299,6 @@ static int mag_nl_checks(void)
 		if (!(Analysis & (ANALYSIS_M | ANALYSIS_F))) {
 			printf("%s\n", "*** the bh key needs analysis M (magnetostatic) or F (eddy current)");
 			return 1;
-		}
-		if (Analysis & ANALYSIS_F) {
-			for (int m = 0; m < NMaterial; m++) {
-				if (Material[m].bhaniso) {
-					printf("%s\n", "*** analysis F supports isotropic bh curves only "
-						"(not per-axis curves)");
-					return 1;
-				}
-			}
-			if (NFreqSweep > 0) {
-				printf("%s\n", "*** a nonlinear (bh) analysis F cannot be combined with "
-					"frequencysweep (solve each frequency separately)");
-				return 1;
-			}
 		}
 		if (NPort != 1) {
 			printf("%s\n", "*** a nonlinear (bh) model requires exactly one port "
@@ -1790,11 +1784,12 @@ int input_data(FILE *fp)
 				"frequencysweep");
 			return 1;
 		}
-		// 交流の発熱 : 周波数は 1 点 (温度場はその周波数での釣り合い)。非線形 (B-H) は熱連成の各回の σ(T) で
+		// 交流の発熱 : 温度場はその周波数での釣り合い (掃引なら点ごと)。非線形 (B-H) は熱連成の各回の σ(T) で
 		// 実効磁気抵抗率の反復を収束するまで解く (入れ子。前の回の ν から始める)。J-A は弾く
 		if ((Analysis == ANALYSIS_A) || (Analysis == ANALYSIS_F)) {
-			if (NFreqSweep > 0) {
-				printf("%s\n", "*** thermal with analysis A / F cannot be combined with "
+			// 掃引は各点で熱連成を初めから解く (定常だけ。過渡は時系列のファイルが点ごとに要る)
+			if ((NFreqSweep > 0) && TransientOn) {
+				printf("%s\n", "*** thermal with transient cannot be combined with "
 					"frequencysweep (solve each frequency separately)");
 				return 1;
 			}
@@ -1840,16 +1835,6 @@ int input_data(FILE *fp)
 		if ((ConvTabN > 0) && (NConv < 1)) {
 			input_warn("convectiontemptable has no effect without convection (it scales "
 				"the h of the convection lines)");
-		}
-		if (RadExchange && ExprT[1]) {
-			printf("%s\n", "*** radiationexchange cannot be combined with a radiationexpr that depends on T "
-				"(the radiosity matrix is built once for constant emissivities)");
-			return 1;
-		}
-		if (RadExchange && (RadTabN > 0)) {
-			printf("%s\n", "*** radiationexchange cannot be combined with radiationtemptable "
-				"(the radiosity matrix is built once for constant emissivities)");
-			return 1;
 		}
 		if (RadExchange && (NRad < 1)) {
 			input_warn("radiationexchange has no effect without radiation");
@@ -1927,23 +1912,9 @@ int input_data(FILE *fp)
 	else if (TransientOn && (Analysis == ANALYSIS_A)) {
 		// 3 次元渦電流の過渡解析 (A-φ、後退 Euler、ポート 1 を voltage x waveform で電圧駆動)。
 		// 線形・J-A (ヒステリシス)・等方性の B-H 曲線の材料、周波数掃引とは併用しない
-		if (NPort != 1) {
-			printf("%s\n", "*** transient with analysis A needs exactly one port");
-			return 1;
-		}
-		if (TransientTheta != 1) {
-			printf("%s\n", "*** transient with analysis A supports theta = 1 (backward Euler) only");
-			return 1;
-		}
 		if (NFreqSweep > 0) {
 			printf("%s\n", "*** transient with analysis A cannot be combined with frequencysweep");
 			return 1;
-		}
-		for (int m = 0; m < NMaterial; m++) {
-			if ((Material[m].nbh[0] > 0) && Material[m].bhaniso) {
-				printf("%s\n", "*** transient with analysis A supports isotropic bh curves only (not per-axis curves)");
-				return 1;
-			}
 		}
 	}
 	else if (TransientOn && (Analysis == ANALYSIS_M)) {
@@ -1953,22 +1924,10 @@ int input_data(FILE *fp)
 			printf("%s\n", "*** transient with analysis M needs exactly one port");
 			return 1;
 		}
-		if (TransientTheta != 1) {
-			printf("%s\n", "*** transient with analysis M supports theta = 1 (backward Euler) only "
-				"(the hysteresis state is committed at the end of each step)");
-			return 1;
-		}
 		if (NSweep > 0) {
 			printf("%s\n", "*** transient with analysis M cannot be combined with currentsweep "
 				"(use waveform for the current history)");
 			return 1;
-		}
-		for (int m = 0; m < NMaterial; m++) {
-			if ((Material[m].nbh[0] > 0) && !Material[m].ja.on) {
-				printf("%s\n", "*** transient with analysis M supports linear and Jiles-Atherton "
-					"materials only (not bh curves)");
-				return 1;
-			}
 		}
 	}
 	else if (TransientOn) {
@@ -2112,14 +2071,10 @@ int input_data(FILE *fp)
 			}
 			// 非線形 (B-H) の A (実効磁気抵抗率法)。**この分岐は非構造格子の早期 return
 			// の手前なので、下の構造格子向けの bh の検査はここには効かない**
+			if (bh_axis_check()) return 1;
 			int nl3 = 0;
 			for (int m = 0; m < NMaterial; m++) {
-				if (Material[m].nbh[0] > 0) nl3 = 1;
-				if ((Material[m].nbh[0] > 0) && Material[m].bhaniso) {
-					printf("%s\n", "*** analysis A supports isotropic bh curves only "
-						"(not per-axis curves)");
-					return 1;
-				}
+				if ((Material[m].nbh[0] > 0) || Material[m].ja.on) nl3 = 1;
 				if (Material[m].ja.on && !TransientOn) {
 					printf("%s\n", "*** the ja key with analysis A needs transient (hysteresis is solved in the time domain)");
 					return 1;
@@ -2130,13 +2085,8 @@ int input_data(FILE *fp)
 				input_warn("javector has no effect with analysis A (the 3-D hysteresis is always the vector J-A)");
 			}
 			if (nl3 && (NPort != 1)) {
-				printf("%s\n", "*** a nonlinear (bh) model requires exactly one port "
+				printf("%s\n", "*** a nonlinear (bh / ja) model requires exactly one port "
 					"(superposition does not hold)");
-				return 1;
-			}
-			if (nl3 && (NFreqSweep > 0)) {
-				printf("%s\n", "*** a nonlinear (bh) analysis A cannot be combined with "
-					"frequencysweep (solve each frequency separately)");
 				return 1;
 			}
 		}

@@ -4372,7 +4372,9 @@ static int ho_raise(void)
 		if (P == qmin) return 0;
 		trimix = 1;
 	}
-	else if ((PendN == 0) && (P == qmin) && !(ser && cpl)) return 0;
+	// 辺要素 (E / A) の空間は完全 Lagrange の節点の格子から作る (∇N が辺の空間に入る) ので、serendipity だけの格子も
+	// 27 / 18 節点に上げる (元の要素の写像の上に面心・体心を足すので形は変わらない)。節点要素の解析は 20 / 15 節点のまま解く
+	else if ((PendN == 0) && (P == qmin) && !(ser && (cpl || (Analysis & (ANALYSIS_E | ANALYSIS_A))))) return 0;
 	if (dim3 && (NPyr > 0)) {
 		printf("%s\n", "*** mesh : elements of different orders cannot be raised in a mesh with pyramids "
 			"(pyramids are first order only)");
@@ -7625,6 +7627,14 @@ static void trin_shape(int nen, const double lam[3], double n[TRI_NMAX], double 
 		}
 		return;
 	}
+	if (nen == 3) {
+		// 1 次 (断面 2 次元の相互放射が辺の点を引く)
+		for (int i = 0; i < 3; i++) {
+			n[i] = lam[i];
+			for (int a = 0; a < 3; a++) dl[i][a] = ((a == i) ? 1 : 0);
+		}
+		return;
+	}
 	const double l4[4] = {lam[0], lam[1], lam[2], 0};
 	const int p = ((nen == 36) ? 7 : (nen == 28) ? 6 : (nen == 21) ? 5 : (nen == 15) ? 4 : 3);
 	for (int i = 0; i < nen; i++) {
@@ -7728,6 +7738,52 @@ int tri_ja_ip(int e, int q, int32_t nd[TRI_NMAX], double gn[TRI_NMAX][2], double
 }
 
 
+// gauss01 の公開版 (熱の露出辺)
+void gauss01_pub(int n, double *x, double *w)
+{
+	gauss01(n, x, w);
+}
+
+
+// 高次の三角形 e の積分点 q (0..tri_ja_nip()-1、剛性・質量と同じ則) の形状関数 n・面内勾配 gn・重み w。戻り値は節点数 (0 = 退化)。
+// 断面 2 次元の熱 (thermal + F) が使う
+int tri_sip(int e, int q, int32_t nd[TRI_NMAX], double n[TRI_NMAX], double gn[TRI_NMAX][2], double *w)
+{
+	tri_ja_nip();		// 積分点の表 JqLam を作る
+	const int nen = tri_nodes(e, nd);
+	double det, dl[TRI_NMAX][3];
+	if (tri6_grad(nd, nen, JqLam[q], gn, &det)) return 0;
+	trin_shape(nen, JqLam[q], n, dl);
+	*w = JqW[q] * fabs(det);
+	return nen;
+}
+
+
+// 高次の三角形 e の頂点 a -> b の辺 (曲がっていてよい) の媒介変数 s (0..1) の点 : 形状関数 n、|dx/ds| を *jac に。戻り値は節点数
+int tri_edge_point(int e, int32_t a, int32_t b, double s, int32_t nd[TRI_NMAX], double n[TRI_NMAX], double *jac)
+{
+	const int nen = tri_nodes(e, nd);
+	int la = -1, lb = -1;
+	for (int l = 0; l < 3; l++) {
+		if (nd[l] == a) la = l;
+		if (nd[l] == b) lb = l;
+	}
+	if ((la < 0) || (lb < 0)) return 0;
+	double lam[3] = {0, 0, 0}, dl[TRI_NMAX][3], t[3] = {0, 0, 0};
+	lam[la] = 1 - s;
+	lam[lb] = s;
+	trin_shape(nen, lam, n, dl);
+	for (int i = 0; i < nen; i++) {
+		const double d = dl[i][lb] - dl[i][la];
+		t[0] += d * Xp[nd[i]];
+		t[1] += d * Yp[nd[i]];
+		t[2] += d * Zp[nd[i]];
+	}
+	*jac = sqrt((t[0] * t[0]) + (t[1] * t[1]) + (t[2] * t[2]));
+	return nen;
+}
+
+
 // 2 次 / 3 次三角形の面積 (等パラメトリック写像で積分する)
 double tri6_area(int e)
 {
@@ -7797,7 +7853,8 @@ int tri_grad_center(int e, double gn[TRI_NMAX][2], int *nen)
 
 // 剛性行列 K_ij = ∫ ν ∇λ_i・∇λ_j dS  (面内の異方性テンソルも扱う)
 // nucell が非 NULL なら要素毎の ν を使う (等方性、非線形解析用)。
-void assemble_nu_tri(crs_t *A, const double *nucell)
+// ten6 が非 NULL なら要素ごとの「∇Az の基底の」テンソル (6 成分) を使う (軸ごとの B-H 曲線など)
+static void assemble_nu_tri_core(crs_t *A, const double *nucell, const double *ten6)
 {
 	int p, q;
 	tri_axes(&p, &q);
@@ -7824,7 +7881,8 @@ void assemble_nu_tri(crs_t *A, const double *nucell)
 			// mode 4 = 「∇Az の基底での ν」。B = ∇×(Az ê_t) なので
 			// 面内 2 成分の入れ替えと非対角の符号反転が要る (assemble.c 参照)
 			double c[6];
-			material_coef_pub(TriMat[e], 4, c);
+			if (ten6 != NULL) for (int d = 0; d < 6; d++) c[d] = ten6[((int64_t)e * 6) + d];
+			else              material_coef_pub(TriMat[e], 4, c);
 			const double cm[3][3] = {{c[0], c[3], c[5]},
 			                         {c[3], c[1], c[4]},
 			                         {c[5], c[4], c[2]}};
@@ -7889,6 +7947,10 @@ void assemble_newton_tri(crs_t *J, const double *az, double *res)
 		const int nen = tri_nodes(e, nd);
 		const material_t *mt = &Material[TriMat[e]];
 		const int aniso = (mt->bhaniso && (mt->nbh[0] > 0));
+		const int lina = mu_aniso(mt);
+		double cm[6] = {0, 0, 0, 0, 0, 0};
+		if (lina) material_coef_pub(TriMat[e], 4, cm);
+		const double cpp = cm[p], cqq = cm[q], cpq = cm[((p + q) == 1) ? 3 : ((p + q) == 3) ? 4 : 5];
 		double re[TRI_NMAX];
 		for (int l = 0; l < nen; l++) {
 			re[l] = 0;
@@ -7912,6 +7974,16 @@ void assemble_newton_tri(crs_t *J, const double *az, double *res)
 			for (int l = 0; l < nen; l++) {
 				gr[0] += az[nd[l]] * gn[l][0];
 				gr[1] += az[nd[l]] * gn[l][1];
+			}
+			if (lina) {
+				// 線形の異方性 (anisomur) : ∇Az の基底の一定のテンソル
+				for (int l = 0; l < nen; l++) {
+					const double f0 = (cpp * gn[l][0]) + (cpq * gn[l][1]);
+					const double f1 = (cpq * gn[l][0]) + (cqq * gn[l][1]);
+					re[l] += ((f0 * gr[0]) + (f1 * gr[1])) * dw;
+					for (int m = 0; m < nen; m++) je[(l * TRI_NMAX) + m] += ((f0 * gn[m][0]) + (f1 * gn[m][1])) * dw;
+				}
+				continue;
 			}
 			if (aniso) {
 				//   R_i  = ∫ [ H_p(B_p) ∂N_i/∂q - H_q(B_q) ∂N_i/∂p ] dS
@@ -7960,25 +8032,13 @@ void assemble_newton_tri(crs_t *J, const double *az, double *res)
 // ベクトル J-A の固定点の行列 (1 次の三角形)。ten6 は要素ごとの ∇A の基底のテンソル (xx, yy, zz, xy, yz, zx、assemble_ja_tri が書く)
 void assemble_nu_tri6(crs_t *A, const double *ten6)
 {
-	int p, q;
-	tri_axes(&p, &q);
-	const int off = (((p + q) == 1) ? 3 : ((p + q) == 3) ? 4 : 5);		// (0,1) -> xy、(1,2) -> yz、(0,2) -> zx
-	crs_zero(A);
-	for (int e = 0; e < NTri; e++) {
-		const int32_t *nd = &Tri[e * 3];
-		double g[3][2], area;
-		if (tri_grad(nd, g, &area)) continue;
-		const double *t = &ten6[(int64_t)e * 6];
-		const double cpp = t[p], cqq = t[q], cpq = t[off];
-		for (int l = 0; l < 3; l++) {
-			for (int m = 0; m < 3; m++) {
-				const double v = (cpp * g[l][0] * g[m][0]) + (cqq * g[l][1] * g[m][1])
-				               + (cpq * ((g[l][0] * g[m][1]) + (g[l][1] * g[m][0])));
-				const int64_t s2 = crs_find(A, nd[l], nd[m]);
-				if (s2 >= 0) A->val[s2] += v * area;
-			}
-		}
-	}
+	assemble_nu_tri_core(A, NULL, ten6);
+}
+
+
+void assemble_nu_tri(crs_t *A, const double *nucell)
+{
+	assemble_nu_tri_core(A, nucell, NULL);
 }
 
 
