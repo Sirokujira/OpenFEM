@@ -8531,6 +8531,50 @@ res=$(awk -v a="$mjc_e1" -v b="$mjc_e2" -v c="$mjc_e3" 'BEGIN { ok = (a <= 1e-2)
 	printf "%s (max rel. error : order 1 %.1e, order 2 %.1e, order 3 %.1e)", ok ? "OK" : "NG", a, b, c }')
 echo "  2-D triangles, J-A conductors (B varies through the thickness) : mean B == forward J-A over H(s) = s I/W : $res"
 case "$res" in NG*) status=1 ;; esac
+# (f) 未磁化から 1 刻みで深い飽和へ : 固定点の行列の横方向は飽和 (ν = h/b < dh/db) でも真の接線の ν。dh/db のままだと答えは同じまま
+#     1 刻みに 41〜98 回かかり、既定の 50 回の上限に当たって止まった (nlsolver = 50 1e-7、実測)。回数以外では検出できないので 15 回を上限に assert する。
+#     (f1) 1 次の三角形の板 (場は 1 方向) : 実測 5〜7 回 (直す前 41〜87 回)、H = I/W が厳密
+#     (f2) 2 次元の場の構造格子 (strip_ja) : 100 A が 10 回、-100 A が 16 回 (直す前 65 / 95)。最初の磁化 (向きが未確定) は等方なので
+#          ベクトル J-A と同じ式になる。(f3) は磁性体の B-H 曲線を混ぜたもの (実測 11 回、直す前 82 回)
+sed 's/^nlsolver.*/nlsolver = 50 1e-7 1.0/' "$WORK/mj_s.ofe" > "$WORK/mj_big.ofe"
+for i in 10 30 100; do
+	sed "s/^currentsweep.*/currentsweep = $i/" "$WORK/mj_big.ofe" > "$WORK/mj_big$i.ofe"
+	mj_tab "mj_big$i.ofe"
+	res=$(awk -v i="$i" '/Jiles-Atherton hysteresis/ { f = 1; next } f && (NF == 6) && ($1 == "1") { h = $3 + 0; it = $6 + 0 }
+		END { d = (h / (i / 1e-3)) - 1; if (d < 0) d = -d; printf "%s (H error %.1e, %d iterations)", ((it > 0) && (d <= 1e-5) && (it <= 15)) ? "OK" : "NG", d, it }' "$WORK/mj_mj_big$i.ofe.log")
+	echo "  2-D triangles, one step from the virgin state to $i A : H == I/W, at most 15 iterations : $res"
+	case "$res" in NG*) status=1 ;; esac
+done
+cp "$SRC/strip_ja.ofe" "$WORK/"
+sed 's/^currentsweep.*/currentsweep = 100/; s/^nlsolver/javector = 1\nnlsolver/' "$SRC/strip_ja.ofe" > "$WORK/strip_ja_v.ofe"
+awk '/^currentsweep/ { print "currentsweep = 100"; next } /^geometry/ { print "material = 1.0 0\nbh = 3 100 0.5\nbh = 3 1000 1.5\nbh = 3 100000 2.1"; print; print "geometry = 3 1 0 3e-3 0.6e-3 0.8e-3 0 1e-4"; next } { print }' \
+	"$SRC/strip_ja.ofe" > "$WORK/strip_ja_bh.ofe"
+for c in strip_ja strip_ja_v strip_ja_bh; do mj_tab "$c.ofe"; done
+res=$(awk 'NR == 1 { b = $2; i1 = $3 } NR == 2 { c = $2; i2 = $3 } END { d = (b + c) / b; if (d < 0) d = -d
+	printf "%s (%d / %d iterations, |B(-I) + B(I)| / B = %.1e)", ((NR == 2) && (i1 <= 15) && (i2 <= 30) && (d <= 1e-4)) ? "OK" : "NG", i1, i2, d }' "$WORK/mj_strip_ja.ofe.tab")
+echo "  strip_ja (2-D field) : at most 15 / 30 iterations, both saturation tips agree : $res"
+case "$res" in NG*) status=1 ;; esac
+res=$(paste -d' ' "$WORK/mj_strip_ja_v.ofe.tab" "$WORK/mj_strip_ja.ofe.tab" | awk 'NR == 1 && NF == 6 { d = ($2 - $5) / $5; if (d < 0) d = -d; printf "%s (rel. diff %.1e)", (d <= 1e-6) ? "OK" : "NG", d; n = 1 } END { if (!n) print "NG" }')
+echo "  strip_ja (2-D field) : first magnetisation, scalar J-A == vector J-A : $res"
+case "$res" in NG*) status=1 ;; esac
+res=$(awk 'NR == 1 { printf "%s (%d iterations)", (($3 > 0) && ($3 <= 20)) ? "OK" : "NG", $3; n = 1 } END { if (!n) print "NG" }' "$WORK/mj_strip_ja_bh.ofe.tab")
+echo "  strip_ja + B-H curve : at most 20 iterations : $res"
+case "$res" in NG*) status=1 ;; esac
+# (g) 2 次元の場で保磁力を通るループ (strip_ja_loop、構造格子) : 横の磁気抵抗率を割線の ν = h/b のままにすると、第 2 象限で横が負の剛性に
+#     なって固定点が発散する (直す前は途中の点で 50 回を越えて止まった、実測)。残差の dh/db に行列用の
+#     傾き (直線探索では省く) を使うと strip_ja の 2 点目が残差 2.5e-5 で止まる (スレッド数で結果が変わる、実測)。全点の収束・ベクトル J-A との一致 (場の向きがほぼ変わらない所)・
+#     仕事の恒等式・反復の総数を見る
+cp "$SRC/strip_ja_loop.ofe" "$WORK/"
+sed 's/^nlsolver.*/javector = 1\nnlsolver = 200 1e-7 1.0/' "$SRC/strip_ja_loop.ofe" > "$WORK/strip_ja_loopv.ofe"
+for c in strip_ja_loop strip_ja_loopv; do mj_tab "$c.ofe"; done
+res=$(paste -d' ' "$WORK/mj_strip_ja_loop.ofe.tab" "$WORK/mj_strip_ja_loopv.ofe.tab" | awk '{ d = $2 - $5; if (d < 0) d = -d; if (d > m) m = d; it += $3; n++ }
+	END { printf "%s (%d steps, max %.1e T, %d iterations)", ((n == 12) && (m <= 1e-4) && (it <= 110)) ? "OK" : "NG", n, m, it }')
+echo "  strip_ja_loop (2-D field through the coercive field) : B(step) == vector J-A : $res"
+case "$res" in NG*) status=1 ;; esac
+res=$(awk '/hysteresis work : terminals =/ { a = $6 + 0; b = $11 + 0 } END { if (a == "") { print "NG (no work line)"; exit } d = (a - b) / a; if (d < 0) d = -d
+	printf "%s (%.1e)", (d <= 1e-3) ? "OK" : "NG", d }' "$WORK/mj_strip_ja_loop.ofe.log")
+echo "  strip_ja_loop : terminal work == int H dB + linear energy (the component across the reference direction is not counted) : $res"
+case "$res" in NG*) status=1 ;; esac
 
 # 系列の HDF5 出力 (hdf5 = 1)。**HDF5 は任意依存**なので、
 #   ・入っていないビルド : 「hdf5 = 1 が弾かれること」だけを見て残りは skip する

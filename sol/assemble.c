@@ -398,15 +398,6 @@ int mu_aniso_present(void)
 }
 
 
-// 構造格子のスカラーの J-A の横の磁気抵抗率を max(ν, dh/db) にするか (行列はテンソル JaNu6)。場が厳密に 1 方向で他の材料が等方の
-// 線形なら従来の式のまま (答えも丸めも不変)。θ < 1 は横の丸めを後退 Euler のように減衰させないので、ν < 0 の第 2 象限で
-// 横が育って固定点が 1 回 1.4 倍で発散した (plate_line_ja_eddy を CN にした 94 刻み目、実測)
-int ja_transverse(void)
-{
-	return (bh_present() || mu_aniso_present() || (TransientOn && (TransientTheta < 1)));
-}
-
-
 // 断面 2 次元の B-H 曲線の材料点 : 面内の ∇A = (gp, gq) から d = ν ∇A の形の H (残差 ∫ d・∇N) と、その接線 t = {pp, qq, pq}。
 // 軸ごとの曲線は B_p = ∂A/∂q, B_q = −∂A/∂p で軸ごとに分離する (assemble_newton と同じ式)
 static void bh_point2(const material_t *mt, int ip, int iq, double gp, double gq, double d[2], double t[3])
@@ -872,8 +863,12 @@ static void ja_chi_sc(const ja_t *ja, const double *h, const double *m, const do
 // H は B/μ0 - M で代数的に求めると桁落ちする (高透磁率では B/μ0 と M が
 // ほぼ相殺するので、M の相対誤差 1e-3 が H の 100% 誤差になる)。
 // そのため H も B に沿って積分する。積分は Heun 法 (2 次)。
+//
+// dhdb は行列用の傾きで、JaSafeSlope・JaNoTangent・JaHstep の差分によって同じ状態でも値が変わる。残差に入れる横の磁気抵抗率には
+// 必ず dres (終点の χ だけで決まる) を使うこと : dhdb を使うと、差分を省く直線探索の残差が本体と食い違い、更新の長さが
+// 0 につぶれて反復が止まった (strip_ja.ofe、残差 2.5e-5 のまま、スレッド数で結果が変わる、実測)
 void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
-	double *hout, double *mout, double *dhdb)
+	double *hout, double *mout, double *dhdb, double *dres)
 {
 	const int nsub = ((JaSub > 0) ? JaSub : 20);
 	const double db = (b - b0) / nsub;
@@ -906,6 +901,7 @@ void ja_eval(const ja_t *ja, double b0, double h0, double m0, double b,
 	if (coarse) ja_coarse_count();
 
 	double chi = ja_dmdh(ja, h, m, delta);
+	if (dres != NULL) *dres = 1 / (MU0 * (1 + chi));
 	// H(B) は確定済みの状態で枝が切り替わる (B が b0 の両側で傾きが違う折れ点を持つ)。
 	// 過渡解析で B がほとんど動かない点があると反復がその折れ点をまたいで往復し、
 	// 小さい方の傾きの行列では固定点が不安定になる (実測)。JaSafeSlope のときは両方の
@@ -1523,7 +1519,7 @@ static double ja_vec3_selftest_dir(const ja_t *ja, const ja_t *js, const double 
 	double emax = 0, hmax = 0;
 	for (int q = 0; q < 8; q++) {
 		double h, m, dhdb, bn[3], hn[3], mn[3], ns[6];
-		ja_eval(js, bs, hs, ms, bp[q], &h, &m, &dhdb);
+		ja_eval(js, bs, hs, ms, bp[q], &h, &m, &dhdb, NULL);
 		for (int i = 0; i < 3; i++) bn[i] = bp[q] * u[i];
 		ja_eval_vec3(ja, bv, hv, mv, bn, u, hn, mn, ns);
 		for (int i = 0; i < 3; i++) {
@@ -1691,7 +1687,6 @@ void assemble_ja(const double *az, double *res, double *nucell)
 	}
 	const double gp = 1 / sqrt(3.0);
 	const int64_t nnode = num_node();
-	const int mixed = (ja_transverse() && !JaVector);
 
 	memset(res, 0, (size_t)nnode * sizeof(double));
 
@@ -1792,32 +1787,31 @@ void assemble_ja(const double *az, double *res, double *nucell)
 					nusum += nus;
 					continue;
 				}
-				double h = JaHn[id], m = JaMn[id], dhdb;		// JaReuse のときは積分済みの値
-				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb);
+				double h = JaHn[id], m = JaMn[id], dhdb, dres;		// JaReuse のときは積分済みの値
+				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb, &dres);
 				JaBn[id] = bs;
 				JaHn[id] = h;
 				JaMn[id] = m;
 				// ν = H/B は第 2 象限で負になる (残差側だけで使う)
-				nu  = ((fabs(bs) > 1e-12) ? (h / bs) : dhdb);
+				nu  = ((fabs(bs) > 1e-12) ? (h / bs) : dres);
 				nud = dhdb;
-				if (mixed) {
-					// B-H 曲線の材料と混ぜたときは横の磁気抵抗率を max(ν, dh/db) にする (三角形の assemble_ja_tri と同じ理由)。
-					// 割線の ν のままだと H ≈ 0 で横の剛性が 0 になり、Newton の途中の丸めが横に育って 1 回 0.83 倍でしか
-					// 収束しなかった (実測 58 回、これで 21 回)。J-A だけの問題は場が 1 方向で必要が無いので従来の式のまま
-					const double *dg = (haved ? dir : &JaDn[id * 3]);
-					const double nt = ((nu > dhdb) ? nu : dhdb);
-					for (int d = 0; d < 3; d++) {
-						ten[d] += nt + ((dhdb - nt) * dg[d] * dg[d]);
-						ten[3 + d] += (dhdb - nt) * dg[d] * dg[(d + 1) % 3];
-					}
-					for (int l = 0; l < 8; l++) {
-						double u = 0;
-						for (int d = 0; d < 3; d++) u += dn[l][d] * ((h * dg[d]) + (nt * (gr[d] - (bs * dg[d]))));
-						re[l] += u * detj;
-					}
-					nusum += nud;
-					continue;
+				// 基準の向き d に沿う成分は h(b)、横の磁気抵抗率は max(ν, dh/db) (dh/db は残差用の dres。三角形の assemble_ja_tri と同じ式)。割線の ν のままだと
+				// 第 2 象限で横が負の剛性になり、2 次元の場では反転の途中 (|H| < Hc) で固定点が発散して解けなかった (strip_ja_loop.ofe、
+				// 実測)。行列はその真の接線なので反復も速い。場が厳密に 1 方向なら横の成分は 0 で、答えは割線の式と同じ。
+				// 最初の磁化 (向きが未確定) は横の成分が無く、接線は飽和 (ν < dh/db) でも割線の ν
+				const double *dg = (haved ? dir : &JaDn[id * 3]);
+				const double nt = (((nu > dres) || (!haved && (nu > 0))) ? nu : dres);
+				for (int d = 0; d < 3; d++) {
+					ten[d] += nt + ((dhdb - nt) * dg[d] * dg[d]);
+					ten[3 + d] += (dhdb - nt) * dg[d] * dg[(d + 1) % 3];
 				}
+				for (int l = 0; l < 8; l++) {
+					double u = 0;
+					for (int d = 0; d < 3; d++) u += dn[l][d] * ((h * dg[d]) + (nt * (gr[d] - (bs * dg[d]))));
+					re[l] += u * detj;
+				}
+				nusum += nud;
+				continue;
 			}
 			else if (mt->nbh[0] > 0) {
 				// B-H 曲線 (履歴なし)。行列は assemble_ja_matrix が厳密なヤコビアンで組む
@@ -1931,7 +1925,7 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 				gr[1] += az[nd[l]] * gn[l][1];
 			}
 			const double bmag = sqrt((gr[0] * gr[0]) + (gr[1] * gr[1]));
-			double nu, tpp = 0, tqq = 0, tpq = 0, tnu = 0, h0 = 0, bsv = 0, hd[2] = {0, 0};
+			double nu, tpp = 0, tqq = 0, tpq = 0, tnu = 0, h0 = 0, bsv = 0, hnt = 0, hd[2] = {0, 0};
 			int aniso = 0, hperp = 0;
 			for (int d = 0; d < 6; d++) ten[d] = 0;
 			if (!mt->ja.on && ((mt->nbh[0] > 0) || mu_aniso(mt))) {
@@ -1986,20 +1980,22 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 					for (int d = 0; d < 6; d++) JqTen[((((int64_t)e * nip) + qp) * 6) + d] = ten[d];
 					continue;
 				}
-				double h = JaHn[id], m = JaMn[id], dhdb;		// JaReuse のときは積分済みの値
-				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb);
+				double h = JaHn[id], m = JaMn[id], dhdb, dres;		// JaReuse のときは積分済みの値
+				ja_eval(&mt->ja, JaB[id], JaH[id], JaM[id], bs, &h, &m, &dhdb, &dres);
 				JaBn[id] = bs;
 				JaHn[id] = h;
 				JaMn[id] = m;
-				nu  = ((fabs(bs) > 1e-12) ? (h / bs) : dhdb);
+				nu  = ((fabs(bs) > 1e-12) ? (h / bs) : dres);
 				nud = dhdb;
 				// 基準の向き d に沿う成分は h(b)。横の成分は modelling の選択で、従来は割線 H = ν ∇A (剛体の回転と同じ ν = h/b)。
 				// 第 2 象限では ν < 0 で横が負の剛性になり、三角形の格子の離散の ∇A には横成分があるので固定点が 1 回 1.1 倍で
 				// 発散した (2 次の積層板の J-A + 渦電流、反転の後の刻みで残差 2.5e-8 から、実測)。横を max(ν, dh/db) にすると
 				// 横の剛性が正になり、行列 (下のテンソル) が真の接線に一致する。真の解は B ∥ d なので答えは横成分の分しか動かない
-				// (構造格子は場が厳密に 1 方向で、この経路も通らない)
+				// (構造格子の assemble_ja も同じ式)
 				const double *dg = (haved ? dir : &JaDn[id * 3]);
-				if (nu > dhdb) {
+				// 最初の磁化 (向きが未確定) では d が ∇A そのものなので H = h(|B|) ∇A/|∇A| で、横の接線は飽和 (ν < dh/db) でも ν。
+				// dh/db のままだと横が 1 回 1 − ν/(dh/db) 倍でしか縮まない (処女状態から 1 刻みで 2.1 T まで行くと 87 回、実測)
+				if ((nu > dres) || (!haved && (nu > 0))) {
 					// 保磁力の近く (B が小さく H ≈ Hc) は ν が dh/db の数十倍。等方の dh/db の行列では横向きに縮小しない
 					// (細かい 1 次の格子で停滞、実測) ので横だけ ν
 					aniso = 1;
@@ -2008,8 +2004,17 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 					tpq = (dhdb - nu) * dg[0] * dg[1];
 					tnu = nu;
 				}
-				else if (nu < dhdb) {
+				else {
 					hperp = 1;
+					hnt = dres;
+					if (dres != dhdb) {
+						// 行列用の傾きが残差用と違うとき (JaHstep の差分、両方の枝の大きい方) も横は残差と同じ値
+						aniso = 1;
+						tpp = (dhdb * dg[0] * dg[0]) + (dres * (1 - (dg[0] * dg[0])));
+						tqq = (dhdb * dg[1] * dg[1]) + (dres * (1 - (dg[1] * dg[1])));
+						tpq = (dhdb - dres) * dg[0] * dg[1];
+						tnu = dres;
+					}
 					h0 = h;
 					bsv = bs;
 					hd[0] = dg[0];
@@ -2021,8 +2026,8 @@ static void assemble_ja_tri(const double *az, double *res, double *nucell)
 			}
 			if (hperp) {
 				// 横の磁気抵抗率を max(ν, dh/db) にする : H = h d + dh/db (∇A − b d)
-				const double hp = (h0 * hd[0]) + (nud * (gr[0] - (bsv * hd[0])));
-				const double hq = (h0 * hd[1]) + (nud * (gr[1] - (bsv * hd[1])));
+				const double hp = (h0 * hd[0]) + (hnt * (gr[0] - (bsv * hd[0])));
+				const double hq = (h0 * hd[1]) + (hnt * (gr[1] - (bsv * hd[1])));
 				for (int l = 0; l < nen; l++) re[l] += ((gn[l][0] * hp) + (gn[l][1] * hq)) * w;
 			}
 			else {

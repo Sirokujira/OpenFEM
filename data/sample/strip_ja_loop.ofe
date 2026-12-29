@@ -1,0 +1,21 @@
+OpenFEM 1 0
+title = narrow strip over a hysteretic core (2-D field, a full loop through the coercive field)
+xmesh = 0 6 1e-3 8 2e-3 6 3e-3
+ymesh = 0 4 0.1e-3 8 0.5e-3 2 0.6e-3 6 1.6e-3
+zmesh = 0 1 1e-4
+
+material = 1.0 0
+ja = 2 1.6e6 1100 1.6e-3 400 0.2
+geometry = 2 1 0 3e-3 0.1e-3 0.5e-3 0 1e-4
+
+conductor = 0 1 0    3e-3 0      0.1e-3 0 1e-4
+conductor = 1 1 1e-3 2e-3 0.5e-3 0.6e-3 0 1e-4
+
+analysis = M
+tline = Z
+current = 1
+currentsweep = 1 2 1 0 -0.35 -1 -2 -1 0 0.35 1 2
+jasub = 40
+nlsolver = 50 1e-7 1.0
+solver = 50000 5000 1e-12
+end
