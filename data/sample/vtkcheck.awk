@@ -24,6 +24,7 @@
 # 構造格子 (RECTILINEAR_GRID) と非構造格子 (UNSTRUCTURED_GRID) の どちらも扱う。
 # VTK のセルの並びは i が最内なので、体積もその順に作る。
 #
+# 高次のセル (2 次の専用の型 25 26 29 32、Lagrange の 69 71 72 73) は**頂点だけ**で測る (どの型も頂点が先頭に並ぶ)。
 # 非構造格子のセルは **CELL_TYPES で見分ける**:
 #   10 / 24 -> 四面体 (VTK_TETRA / VTK_QUADRATIC_TETRA) -> 体積 (頂点 4 個)
 #    5 / 22 -> 三角形 (VTK_TRIANGLE / VTK_QUADRATIC_TRIANGLE) -> **面積** (頂点 3 個)
@@ -43,6 +44,15 @@
 # 断面 2 次元は単位長あたりで扱うので、面積がそのまま「体積」になり
 # ∫|J|²/(2σ) dA = ½Re(Y) のような恒等式がそのまま使える。
 
+
+# 高次のセル型 -> 同じ形の 1 次のセル型
+function base(t) {
+	if (t == 69) return 5
+	if (t == 71) return 10
+	if ((t == 25) || (t == 29) || (t == 72)) return 12
+	if ((t == 26) || (t == 32) || (t == 73)) return 13
+	return t
+}
 
 # --- 求積で使う道具 ---
 
@@ -216,7 +226,7 @@ END {
 	}
 	else {
 		for (e = 0; e < nc; e++) {
-			ty = ct[e]
+			ty = base(ct[e])
 			if ((ty == 5) || (ty == 22)) {
 				# 三角形 : 面積 = |a x b| / 2 (単位長あたりなのでこれが「体積」)
 				ax = px[c1[e]] - px[c0[e]]; ay = py[c1[e]] - py[c0[e]]; az = pz[c1[e]] - pz[c0[e]]
@@ -256,7 +266,7 @@ END {
 			for (e = 0; e < nc; e++) {
 				# 頂点だけで重心を出す (中間節点は含めない)。切断面のどちら側かを
 				# 決めるだけなので、要素中心の厳密な位置は要らない
-				ty = ct[e]
+				ty = base(ct[e])
 				nn = 4
 				if ((ty == 5) || (ty == 22)) nn = 3
 				if (ty == 12) nn = 8

@@ -1934,7 +1934,7 @@ mx_same "mixed triangle orders in a 2-D mesh (one 3-node triangle among 6-node o
 #       部分空間で厳密に表せる)。同じ頂点の 2 次格子 (plate2d_p3o2.msh、gmsh の -order 2)
 #       より R の誤差が 100 倍以上小さいこと (実測 7200 倍) を assert する。L は 43 倍 (> 10)
 #   (c) 2.2 と 4.1 (同じ gmsh の変換で出したもの) で rlc.csv が完全一致
-#   (d) 場の出力 : 面積と損失の恒等式、セルは頂点だけの三角形 (VTK_TRIANGLE、3 節点)
+#   (d) 場の出力 : 面積と損失の恒等式、セルは VTK_LAGRANGE_TRIANGLE (10 節点)
 #   (e) 次数の混在は弾く
 echo "[plate2d_p3] third-order (10-node) triangles on the 2-D mesh (gmsh tri10)"
 run_case plate2d_p3
@@ -1993,12 +1993,12 @@ res=$(awk '
 	/^CELLS/      { st = "c"; k = 0; next }
 	/^CELL_TYPES/ { st = "t"; k = 0; next }
 	/^[A-Z_]+ /   { st = ""; next }
-	st == "t" { k++; if ($1 != 5) type++; next }
-	st == "c" { if ($1 != 3) nn++; next }
+	st == "t" { k++; if ($1 != 69) type++; next }
+	st == "c" { if ($1 != 10) nn++; next }
 	END { if (k == 0) { printf "NG (no cells)" }
-	      else if (type || nn) { printf "NG (%d not type 5, %d not 3-node)", type, nn }
+	      else if (type || nn) { printf "NG (%d not type 69, %d not 10-node)", type, nn }
 	      else { printf "OK" } }' "$WORK/ofe_field.vtk")
-echo "  VTK cells are vertex triangles (type 5, 3 nodes) : $res"
+echo "  VTK cells are VTK_LAGRANGE_TRIANGLE (type 69, 10 nodes) : $res"
 case "$res" in NG*) status=1 ;; esac
 # (e) 次数の混在 (tri10 を 1 つだけ頂点の tri3 にする) は 3 次に上げて解く。直線の三角形なので一様な 3 次と同じ離散問題
 #     (tri10 の先頭 6 節点を tri6 にすると辺の節点が 1/3 の位置の歪んだ要素になり、上げてもその形のままなので一致しない)
@@ -9322,6 +9322,86 @@ g2_fo R
 g2_pick > "$WORK/g2_f2.txt"
 if [ -s "$WORK/g2_f1.txt" ] && cmp -s "$WORK/g2_f1.txt" "$WORK/g2_f2.txt"; then g2_r=OK; else g2_r=NG; status=1; fi
 echo "  the last port of C L R == the same port of R alone : $g2_r"
+
+echo "[vtk cells] high-order cells : node order == the table made by VTK itself, and VTK's own derivative == E"
+# 高次のセルの節点の並びは Gmsh と VTK で違う。並びを誤っても ParaView は黙って歪んだ要素を描くだけで、体積・面積の恒等式
+# (頂点だけで測る) も変わらない。vtk_order.txt は VTK 自身に作らせた表 (vtk_read_check.py --order)。まっすぐな要素の格子では
+# どの節点も「頂点の値を格子位置で補間した点」に載るはずなので、表と 1 節点ずつ照合する (VTK は要らない)
+g4_run() {	# g4_run <元の .ofe> <格子> <名前> : 場を書かせて <名前>.vtk に残す
+	sed -e "s/^mesh = .*/mesh = $2.msh/" -e 's/^analysis = .*/&\
+fieldout = 1/' -e 's/^solver = .*/solver = 50000 2000 1e-12/' -e 's/^analysis = C L/analysis = C/' "$SRC/$1.ofe" > "$WORK/g4.ofe"
+	(cd "$WORK" && "$OFE" -n 2 g4.ofe > /dev/null 2>&1) || { echo "  $2 : the solver failed -> NG"; status=1; }
+	mv "$WORK/ofe_field.vtk" "$WORK/g4_$3.vtk"
+}
+g4_order() {	# g4_order <名前> <期待するセル型 (空白区切り)>
+	res=$(tr -d '\r' < "$SRC/vtk_order.txt" | awk -v want="$2" '
+		FNR == NR { if ($1 != "#") { for (i = 4; i <= NF; i++) at[$1, $2, i - 4] = $i; ord[$1, $2] = $3 } next }
+		NF == 0       { next }
+		/^POINTS/     { st = "p"; n = 0; next }
+		/^CELLS/      { st = "c"; m = 0; next }
+		/^CELL_TYPES/ { st = "t"; k = 0; next }
+		/^[A-Z_]+ /   { st = ""; next }
+		st == "p" { x[n, 0] = $1; x[n, 1] = $2; x[n, 2] = $3; n++; next }
+		st == "c" { nc[m] = $1; for (i = 0; i < $1; i++) c[m, i] = $(i + 2); m++; next }
+		st == "t" { t[k++] = $1; seen[$1]++; next }
+		END {
+			split(want, w, " "); for (i in w) { if (!(w[i] in seen)) miss = miss " " w[i]; delete seen[w[i]] }
+			for (i in seen) miss = miss " extra " i
+			for (e = 0; e < k; e++) {
+				p = ord[t[e], nc[e]]; if (!p) { bad++; continue }
+				ty = t[e]
+				tri = ((ty == 22) || (ty == 69)); tet = ((ty == 24) || (ty == 71)); hex = ((ty == 25) || (ty == 29) || (ty == 72))
+				nv = (tri ? 3 : tet ? 4 : hex ? 8 : 6)
+				for (i = 0; i < nc[e]; i++) {
+					q = at[ty, nc[e], i]; a = substr(q, 1, 1) / p; b = substr(q, 2, 1) / p; g = substr(q, 3, 1) / p
+					if (tri || tet) { N[0] = 1 - a - b - g; N[1] = a; N[2] = b; N[3] = g }
+					else if (hex) { N[0] = (1-a)*(1-b)*(1-g); N[1] = a*(1-b)*(1-g); N[2] = a*b*(1-g); N[3] = (1-a)*b*(1-g)
+					                N[4] = (1-a)*(1-b)*g; N[5] = a*(1-b)*g; N[6] = a*b*g; N[7] = (1-a)*b*g }
+					else { N[0] = (1-a-b)*(1-g); N[1] = a*(1-g); N[2] = b*(1-g); N[3] = (1-a-b)*g; N[4] = a*g; N[5] = b*g }
+					for (d = 0; d < 3; d++) {
+						s = 0; h = 0
+						for (v = 0; v < nv; v++) { s += N[v] * x[c[e, v], d]; z = x[c[e, v], d] - x[c[e, 0], d]; if (z < 0) z = -z; if (z > h) h = z }
+						z = s - x[c[e, i], d]; if (z < 0) z = -z
+						size = x[c[e, 6 % nv], d]; if (size < 0) size = -size
+						if (z > 1e-6 * (h + 1e-3 * size) + 1e-15) off++
+					}
+					tot++
+				}
+			}
+			printf "%s (%d cells, %d nodes, type %s)", ((k > 0) && (k == m) && !bad && !off && (miss == "")) ? "OK" : ("NG" miss " : " bad + 0 " cells not in the table, " off + 0 " coordinates off"), k, tot, want
+		}' - "$WORK/g4_$1.vtk")
+	echo "  $1 : every node sits where VTK expects it : $res"
+	case "$res" in OK*) ;; *) status=1 ;; esac
+}
+for g4 in "box_p2 24" "box_p3 71" "box_p4 71" "box_p5 71" "box_p6 71" "box_p7 71" "box_hex2s 25" "box_hex2 29" "box_hex3 72" "box_hex4 72" \
+	"box_hex5 72" "box_hex6 72" "box_hex7 72" "box_prism2s 26" "box_prism2 32" "box_prism3 73" "box_prism4 73" "box_prism5 73" "box_prism6 73" \
+	"box_prism7 73" "boxmix2 24 32" "boxmix3 71 73"; do
+	g4_run box_hex "${g4%% *}" "${g4%% *}"
+	g4_order "${g4%% *}" "${g4#* }"
+done
+for g4 in "plate2d_p2 22" "plate2d_p3 69" "plate2d_p4 69" "plate2d_p5 69" "plate2d_p6 69" "plate2d_p7 69"; do
+	g4_run plate2d_ac "${g4%% *}" "${g4%% *}"
+	g4_order "${g4%% *}" "${g4#* }"
+done
+# 本物の VTK に読ませ、VTK の形状関数でセルの中心の勾配を取ってソルバーの E と比べる (曲がった要素。VTK の入った python が
+# あるときだけ。CI は HDF5 のジョブに入れてある)
+g4_py="${OFE_VTK_PYTHON:-python3}"
+if "$g4_py" -c 'import vtk' > /dev/null 2>&1; then
+	g4_f=""
+	for g4 in coax_p1c coax_p2 coax_p3 coax_p4 coax_p5 coax_p6 coax_hex2 coax_hex3a coax_hex4a coax_hex5a coax_hex6a coax_hex7a coax_prism3a coax_prism4a \
+		coax_prism5a coax_prism6a coax_prism7a coaxmix2a coaxmix3a; do
+		g4_run coax_hex2 "$g4" "$g4"
+		g4_f="$g4_f g4_$g4.vtk"
+	done
+	(cd "$WORK" && "$g4_py" "$SRC/vtk_read_check.py" $g4_f g4_box_hex2s.vtk g4_box_prism2s.vtk g4_plate2d_p2.vtk g4_plate2d_p3.vtk g4_plate2d_p7.vtk) > "$WORK/g4_py.txt" 2>&1 || status=1
+	tr -d '\r' < "$WORK/g4_py.txt" | sed 's/^/  read by VTK : /'
+	"$g4_py" "$SRC/vtk_read_check.py" --order | tr -d '\r' | grep -v '^#' > "$WORK/g4_o1.txt" || status=1
+	tr -d '\r' < "$SRC/vtk_order.txt" | grep -v '^#' > "$WORK/g4_o2.txt"
+	if cmp -s "$WORK/g4_o1.txt" "$WORK/g4_o2.txt"; then echo "  this VTK makes the same table as vtk_order.txt : OK"
+	else echo "  this VTK makes a different table from vtk_order.txt : NG" >&2; status=1; fi
+else
+	echo "  no python with VTK : the files are checked against the table alone (skipped)"
+fi
 
 echo "[spice netlist] ofe_circuit.sp solved at its nodes == the matrices of rlc.csv ..."
 # 回路の側から見る検査。ngspice が無くても見られるように、出力したネットリスト (R / L / C / K / V / H) を修正節点法で

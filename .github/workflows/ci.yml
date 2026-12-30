@@ -144,6 +144,10 @@ jobs:
       - name: Install HDF5 (library + h5dump) and ngspice (solves the netlists of ofe_post)
         run: sudo apt-get update && sudo apt-get install -y libhdf5-dev hdf5-tools ngspice
 
+      # 場の出力 (高次のセル) を本物の VTK に読ませる検査用。無いと skip になるので、下で実際に走ったことを見る
+      - name: Install VTK (reads the field output)
+        run: python3 -m venv /tmp/vtkenv && /tmp/vtkenv/bin/pip install -q vtk==9.7.3
+
       - name: Configure (WITH_HDF5=ON)
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DWITH_HDF5=ON
 
@@ -165,12 +169,17 @@ jobs:
         # 失敗した検査をログの末尾にまとめて出す (途中の NG の行はログの末尾からは見えない)
         run: |
           set -o pipefail
+          export OFE_VTK_PYTHON=/tmp/vtkenv/bin/python
           sh data/sample/rlc_check.sh "$GITHUB_WORKSPACE/bin/ofe" "$GITHUB_WORKSPACE/bin/ofe_post" /tmp/rlc-check 2>&1 | tee /tmp/rlc.log || { echo "---- failed checks (summary) ----"; grep -E "NG|FAIL|failed|not found|\*\*\*" /tmp/rlc.log | grep -v -E ": OK|-> OK" | cut -c1-300 | tail -40; exit 1; }
 
       # ngspice が無いと黙って skip するので、実際に走ったことを見る
       - name: The netlists must actually have been solved by ngspice (not skipped)
         run: |
           test "$(grep -c 'ngspice with REF on a floating node == awk : OK' /tmp/rlc.log)" -eq 8
+
+      - name: The field files must actually have been read by VTK (not skipped)
+        run: |
+          test "$(grep -c 'read by VTK : .* : OK' /tmp/rlc.log)" -eq 24
 
       - name: Upload logs on failure
         if: failure()

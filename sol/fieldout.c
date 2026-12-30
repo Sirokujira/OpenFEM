@@ -8,7 +8,7 @@ fieldout.c
 要るので、レガシー VTK の ASCII を選ぶ (書式が単純で、読み手が最も多い)。
 
   構造格子   -> DATASET RECTILINEAR_GRID
-  非構造格子 -> DATASET UNSTRUCTURED_GRID (VTK_TETRA = 10)
+  非構造格子 -> DATASET UNSTRUCTURED_GRID (高次の要素は曲がったまま高次のセルで書く)
 
 **節点の並びに注意。** VTK の構造格子は x が最内 (x, y, z の順に遅くなる) だが、
 本コードの node_index() は z が最内なので、書き出しでは並べ替える。
@@ -274,9 +274,224 @@ void field_free(void)
 }
 
 
+// ---- 高次の要素のセル ----
+//
+// 2 次は専用のセル型 (VTK_QUADRATIC_* / VTK_TRIQUADRATIC_HEXAHEDRON / VTK_BIQUADRATIC_QUADRATIC_WEDGE)、
+// 3〜7 次は VTK の Lagrange のセル型で、曲がった形と中間節点の値をそのまま書く。
+// VTK の節点の並びは Gmsh と違う (三角形だけは全次数で同じ)。下の規則は VTK 9.7.3 のセルが返す節点の
+// 局所座標 (GetParametricCoords) から読み取ったもの (data/sample/vtk_read_check.py が本物の VTK で確かめる)。
+// 2 次の専用のセルの並びも同じ規則の p = 2 (serendipity の 20 / 15 節点はその先頭) になっている。
+
+static int vtk_tri_rule(int p, int (*out)[3])
+{
+	if (p == 0) { out[0][0] = out[0][1] = out[0][2] = 0; return 1; }
+	int n = 0;
+	for (int v = 0; v < 3; v++) {
+		for (int c = 0; c < 3; c++) out[n][c] = ((c == v) ? p : 0);
+		n++;
+	}
+	for (int e = 0; e < 3; e++) {
+		for (int k = 1; k < p; k++) {
+			out[n][e] = p - k;
+			out[n][(e + 1) % 3] = k;
+			out[n][(e + 2) % 3] = 0;
+			n++;
+		}
+	}
+	if (p >= 3) {
+		const int m = vtk_tri_rule(p - 3, &out[n]);
+		for (int s = 0; s < m; s++) {
+			for (int c = 0; c < 3; c++) out[n + s][c] += 1;
+		}
+		n += m;
+	}
+	return n;
+}
+
+// 四面体 : 頂点、辺 (0,1) (1,2) (2,0) (0,3) (1,3) (2,3)、面 (0,1,3) (2,3,1) (0,3,2) (0,2,1) に次数 p−3 の三角形、
+// 内部に次数 p−4 の四面体。out は重心座標の多重指数
+static int vtk_tet_rule(int p, int (*out)[4])
+{
+	static const int ed[6][2] = {{0, 1}, {1, 2}, {2, 0}, {0, 3}, {1, 3}, {2, 3}};
+	static const int fc[4][3] = {{0, 1, 3}, {2, 3, 1}, {0, 3, 2}, {0, 2, 1}};
+	for (int c = 0; c < 4; c++) out[0][c] = 0;
+	if (p == 0) return 1;
+	int n = 0;
+	for (int v = 0; v < 4; v++) {
+		for (int c = 0; c < 4; c++) out[n][c] = ((c == v) ? p : 0);
+		n++;
+	}
+	for (int e = 0; e < 6; e++) {
+		for (int k = 1; k < p; k++) {
+			for (int c = 0; c < 4; c++) out[n][c] = 0;
+			out[n][ed[e][0]] = p - k;
+			out[n][ed[e][1]] = k;
+			n++;
+		}
+	}
+	if (p >= 3) {
+		int sub[TRI_NMAX][3];
+		const int m = vtk_tri_rule(p - 3, sub);
+		for (int f = 0; f < 4; f++) {
+			for (int s = 0; s < m; s++) {
+				for (int c = 0; c < 4; c++) out[n][c] = 0;
+				for (int c = 0; c < 3; c++) out[n][fc[f][c]] = sub[s][c] + 1;
+				n++;
+			}
+		}
+	}
+	if (p >= 4) {
+		const int m = vtk_tet_rule(p - 4, &out[n]);
+		for (int s = 0; s < m; s++) {
+			for (int c = 0; c < 4; c++) out[n + s][c] += 1;
+		}
+		n += m;
+	}
+	return n;
+}
+
+static void put3(int (*out)[4], int *n, int a, int b, int c)
+{
+	out[*n][0] = a;
+	out[*n][1] = b;
+	out[*n][2] = c;
+	out[*n][3] = 0;
+	(*n)++;
+}
+
+// 六面体 : out は各方向の格子位置 (0..p)。鉛直の辺の最後の 2 本の順は**ファイルの版で違う** : 旧形式の 5.1 より前の
+// ファイルの Lagrange の六面体は (0,p) (p,p) の順と決まっていて、新しい VTK は読むときに入れ替える (実測)。ここのヘッダは
+// 3.0 なのでその旧い順で書く。2 次の専用のセルは版によらず (p,p) (0,p) の順
+static int vtk_hex_rule(int p, int (*out)[4])
+{
+	static const int xy[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+	int n = 0;
+	for (int k = 0; k < 2; k++) {
+		for (int v = 0; v < 4; v++) put3(out, &n, p * xy[v][0], p * xy[v][1], p * k);
+	}
+	for (int k = 0; k < 2; k++) {
+		for (int i = 1; i < p; i++) put3(out, &n, i, 0, p * k);
+		for (int j = 1; j < p; j++) put3(out, &n, p, j, p * k);
+		for (int i = 1; i < p; i++) put3(out, &n, i, p, p * k);
+		for (int j = 1; j < p; j++) put3(out, &n, 0, j, p * k);
+	}
+	for (int e = 0; e < 4; e++) {
+		const int v = (((p >= 3) && (e >= 2)) ? (5 - e) : e);
+		for (int k = 1; k < p; k++) put3(out, &n, p * xy[v][0], p * xy[v][1], k);
+	}
+	for (int f = 0; f < 6; f++) {
+		const int w = p * (f & 1);
+		for (int b = 1; b < p; b++) {
+			for (int a = 1; a < p; a++) {
+				if (f < 2) put3(out, &n, w, a, b);
+				else if (f < 4) put3(out, &n, a, w, b);
+				else put3(out, &n, a, b, w);
+			}
+		}
+	}
+	for (int k = 1; k < p; k++) {
+		for (int j = 1; j < p; j++) {
+			for (int i = 1; i < p; i++) put3(out, &n, i, j, k);
+		}
+	}
+	return n;
+}
+
+// 角柱 : out は (λ1, λ2, ζ) の格子位置
+static int vtk_prism_rule(int p, int (*out)[4])
+{
+	static const int tv[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+	int n = 0;
+	for (int k = 0; k < 2; k++) {
+		for (int v = 0; v < 3; v++) put3(out, &n, p * tv[v][0], p * tv[v][1], p * k);
+	}
+	for (int k = 0; k < 2; k++) {
+		for (int i = 1; i < p; i++) put3(out, &n, i, 0, p * k);
+		for (int i = 1; i < p; i++) put3(out, &n, p - i, i, p * k);
+		for (int i = 1; i < p; i++) put3(out, &n, 0, p - i, p * k);
+	}
+	for (int v = 0; v < 3; v++) {
+		for (int k = 1; k < p; k++) put3(out, &n, p * tv[v][0], p * tv[v][1], k);
+	}
+	for (int k = 0; k < 2; k++) {
+		for (int j = 1; j < p; j++) {
+			for (int i = 1; (i + j) < p; i++) put3(out, &n, i, j, p * k);
+		}
+	}
+	for (int f = 0; f < 3; f++) {
+		for (int k = 1; k < p; k++) {
+			for (int i = 1; i < p; i++) {
+				if (f == 0) put3(out, &n, i, 0, k);
+				else if (f == 1) put3(out, &n, p - i, i, k);
+				else put3(out, &n, 0, p - i, k);
+			}
+		}
+	}
+	for (int k = 1; k < p; k++) {
+		for (int j = 1; j < p; j++) {
+			for (int i = 1; (i + j) < p; i++) put3(out, &n, i, j, k);
+		}
+	}
+	return n;
+}
+
+
+// 種別 kind・節点数 nen の要素の VTK のセル型を返し、perm[VTK の順] = 局所節点の番号 を作る
+// (1 次の要素は並びが Gmsh と同じ)。全部の節点が 1 対 1 に対応しなければ 0 (内部エラー)
+static int vtk_cell(int kind, int nen, int *perm)
+{
+	static int v[ELEM_NMAX][4], g[ELEM_NMAX][4];		// 直列でだけ呼ぶ
+	const int hex = (kind == MESHELEM_HEX);
+	int type, n, p = 0;
+
+	for (int a = 0; a < nen; a++) perm[a] = a;
+	if (kind == MESHELEM_PYR) return 14;
+	if (nen == ((kind == MESHELEM_TET) ? 4 : hex ? 8 : 6)) return ((kind == MESHELEM_TET) ? 10 : hex ? 12 : 13);
+
+	if (kind == MESHELEM_TET) {
+		p = TetOrder;
+		type = ((p == 2) ? 24 : 71);
+		n = vtk_tet_rule(p, v);
+		for (int a = 0; a < nen; a++) {
+			const int *ix = tet_ho_index(a);
+			for (int c = 0; c < 4; c++) g[a][c] = ix[c];
+		}
+	}
+	else {
+		for (int a = 0; a < nen; a++) {
+			int ix[4] = {0, 0, 0, 0};
+			p = (hex ? hex_lattice2(a, ix) : prism_lattice2(a, ix));
+			if (p == 0) return 0;
+			for (int c = 0; c < 3; c++) g[a][c] = ix[hex ? c : (c + 1)];		// 角柱は (λ1, λ2, ζ)
+			g[a][3] = 0;
+		}
+		n = (hex ? vtk_hex_rule(p, v) : vtk_prism_rule(p, v));
+		if (p >= 3) type = (hex ? 72 : 73);
+		else type = (hex ? ((nen == 20) ? 25 : 29) : ((nen == 15) ? 26 : 32));
+	}
+	if ((nen > n) || ((p >= 3) && (nen != n))) return 0;
+	for (int i = 0; i < nen; i++) {
+		int hit = -1;
+		for (int a = 0; a < nen; a++) {
+			if ((g[a][0] == v[i][0]) && (g[a][1] == v[i][1]) && (g[a][2] == v[i][2]) && (g[a][3] == v[i][3])) hit = a;
+		}
+		if (hit < 0) return 0;
+		perm[i] = hit;
+	}
+	return type;
+}
+
+
 // ---- 書き出し ----
 
-static void write_grid(FILE *fp)
+static int kind_slot(int kind)
+{
+	return ((kind == MESHELEM_TET) ? 0 : (kind == MESHELEM_HEX) ? 1 : (kind == MESHELEM_PRISM) ? 2 : 3);
+}
+
+
+// 戻り値は 0 : 正常、1 : 内部エラー (セルの節点の対応が作れない)
+static int write_grid(FILE *fp)
 {
 	if (MeshMode && (MeshDim == 2)) {
 		fprintf(fp, "DATASET UNSTRUCTURED_GRID\n");
@@ -284,10 +499,9 @@ static void write_grid(FILE *fp)
 		for (int i = 0; i < NNode; i++) {
 			fprintf(fp, "%.9e %.9e %.9e\n", Xp[i], Yp[i], Zp[i]);
 		}
-		// VTK_QUADRATIC_TRIANGLE (22) の中間節点の並びは Gmsh の tri6 と同じ
-		// ((0,1) (1,2) (2,0))。四面体と違い並べ替えは要らない。3 次 (tri10) は 3 次四面体と
-		// 同じく頂点だけの 1 次セルで書く (VTK の Lagrange 三角形の並びは検証できないので)
-		const int nen = ((TetOrder == 2) ? 6 : 3);
+		// 三角形の節点の並びは全次数で Gmsh と VTK が同じ (頂点、辺 (0,1) (1,2) (2,0)、内部は次数 p−3 の三角形)。
+		// VTK_TRIANGLE 5 / VTK_QUADRATIC_TRIANGLE 22 / VTK_LAGRANGE_TRIANGLE 69
+		const int nen = ((TetOrder < 2) ? 3 : (((TetOrder + 1) * (TetOrder + 2)) / 2));
 		fprintf(fp, "\nCELLS %d %d\n", NTri, (nen + 1) * NTri);
 		for (int e = 0; e < NTri; e++) {
 			int32_t nd[TRI_NMAX];
@@ -297,73 +511,42 @@ static void write_grid(FILE *fp)
 			fprintf(fp, "\n");
 		}
 		fprintf(fp, "\nCELL_TYPES %d\n", NTri);
-		// VTK_TRIANGLE = 5, VTK_QUADRATIC_TRIANGLE = 22
-		for (int e = 0; e < NTri; e++) fprintf(fp, "%d\n", ((nen == 6) ? 22 : 5));
+		for (int e = 0; e < NTri; e++) fprintf(fp, "%d\n", ((nen == 3) ? 5 : (nen == 6) ? 22 : 69));
 	}
 	else if (MeshMode) {
 		/*
 		3 次元の非構造格子 (四面体・六面体・角柱・ピラミッド、混在可)。
 		VTK の CELLS は要素ごとに節点数を書けるので、種別が混ざっていても
-		そのまま並べられる。**節点の並びは Gmsh と VTK で同じ**なので
-		入れ替えは要らない (2 次四面体だけは中間節点の並びが違う)。
-		  VTK_TETRA 10 / VTK_QUADRATIC_TETRA 24 / VTK_HEXAHEDRON 12 / VTK_WEDGE 13
-		  / VTK_PYRAMID 14
+		そのまま並べられる。1 次の節点の並びは Gmsh と VTK で同じ、高次は vtk_cell() で並べ替える
 		*/
-		static const int g2v[6] = {0, 1, 2, 3, 5, 4};
-		const int p2 = (TetOrder == 2);
+		static int perm[4][ELEM_NMAX];		// 種別ごと (次数は格子で 1 つ)
+		int type[4] = {0, 0, 0, 0};
 		const int ne = elem3d_count();
 		fprintf(fp, "DATASET UNSTRUCTURED_GRID\n");
 		fprintf(fp, "POINTS %d double\n", NNode);
 		for (int i = 0; i < NNode; i++) {
 			fprintf(fp, "%.9e %.9e %.9e\n", Xp[i], Yp[i], Zp[i]);
 		}
-		/*
-		2 次の六面体・角柱は**頂点だけの 1 次セル**として書く。VTK の
-		QUADRATIC_HEXAHEDRON (25) / TRIQUADRATIC_HEXAHEDRON (29) /
-		QUADRATIC_WEDGE (26) は中間節点の並びが Gmsh と違ううえ、手元の
-		ツールで検証できない並べ替え表を書いても「動くつもりのコード」に
-		しかならない。頂点セルなら並びは 1 次と同一で、CELL_DATA の対応
-		(要素あたり 1 セル) も変わらない。中間節点は POINT_DATA に含まれるが
-		セルから参照されないだけで、VTK として正しいファイルになる
-		*/
 		int64_t total = 0;
 		for (int e = 0; e < ne; e++) {
 			int32_t nd[ELEM_NMAX];
-			int nen = elem3d_nodes(e, nd);
-			const int kind = elem3d_kind(e);
-			if ((kind == MESHELEM_HEX) && (nen > 8)) nen = 8;
-			if ((kind == MESHELEM_PRISM) && (nen > 6)) nen = 6;
-			if ((kind == MESHELEM_TET) && (nen > 10)) nen = 4;	// 3 次は頂点セル
+			const int nen = elem3d_nodes(e, nd);
+			const int k = kind_slot(elem3d_kind(e));
+			if (type[k] == 0) type[k] = vtk_cell(elem3d_kind(e), nen, perm[k]);
+			if (type[k] == 0) return 1;
 			total += nen + 1;
 		}
 		fprintf(fp, "\nCELLS %d %lld\n", ne, (long long)total);
 		for (int e = 0; e < ne; e++) {
 			int32_t nd[ELEM_NMAX];
-			int nen = elem3d_nodes(e, nd);
-			const int kind = elem3d_kind(e);
-			if ((kind == MESHELEM_HEX) && (nen > 8)) nen = 8;
-			if ((kind == MESHELEM_PRISM) && (nen > 6)) nen = 6;
-			// 3 次 (20 節点) の四面体も頂点だけの 1 次セルにする (2 次の六面体と同じ理由 :
-			// VTK_LAGRANGE_TETRAHEDRON の節点の並びを手元のツールで検証できない)
-			if ((kind == MESHELEM_TET) && (nen > 10)) nen = 4;
+			const int nen = elem3d_nodes(e, nd);
+			const int *pm = perm[kind_slot(elem3d_kind(e))];
 			fprintf(fp, "%d", nen);
-			if ((kind == MESHELEM_TET) && (nen == 10)) {
-				// VTK_QUADRATIC_TETRA は中間節点の最後の 2 つが Gmsh と逆
-				for (int l = 0; l < 4; l++) fprintf(fp, " %d", nd[l]);
-				for (int l = 4; l < 10; l++) fprintf(fp, " %d", nd[4 + g2v[l - 4]]);
-			}
-			else {
-				for (int l = 0; l < nen; l++) fprintf(fp, " %d", nd[l]);
-			}
+			for (int l = 0; l < nen; l++) fprintf(fp, " %d", nd[pm[l]]);
 			fprintf(fp, "\n");
 		}
 		fprintf(fp, "\nCELL_TYPES %d\n", ne);
-		for (int e = 0; e < ne; e++) {
-			const int kind = elem3d_kind(e);
-			const int ty = ((kind == MESHELEM_HEX) ? 12 : (kind == MESHELEM_PRISM) ? 13
-			              : (kind == MESHELEM_PYR) ? 14 : (p2 ? 24 : 10));
-			fprintf(fp, "%d\n", ty);
-		}
+		for (int e = 0; e < ne; e++) fprintf(fp, "%d\n", type[kind_slot(elem3d_kind(e))]);
 	}
 	else {
 		fprintf(fp, "DATASET RECTILINEAR_GRID\n");
@@ -375,6 +558,7 @@ static void write_grid(FILE *fp)
 		fprintf(fp, "Z_COORDINATES %d double\n", Nz + 1);
 		for (int k = 0; k <= Nz; k++) fprintf(fp, "%.9e\n", Zn[k]);
 	}
+	return 0;
 }
 
 
@@ -464,7 +648,11 @@ int field_write(FILE *fp_log)
 	fprintf(fp, "# vtk DataFile Version 3.0\n");
 	fprintf(fp, "%s (%s)\n", ((Title[0] != '\0') ? Title : PROGRAM), PROGRAM);
 	fprintf(fp, "ASCII\n");
-	write_grid(fp);
+	if (write_grid(fp)) {
+		fprintf(fp_log, "*** internal error : no VTK cell for this element order, %s is incomplete\n", FN_field);
+		fclose(fp);
+		return 1;
+	}
 
 	if (NFieldN > 0) {
 		fprintf(fp, "\nPOINT_DATA %lld\n", (long long)num_node());

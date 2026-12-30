@@ -370,12 +370,18 @@ frequency [Hz],C(1;1),G(1;1),R(1;1)
 | 格子 | DATASET |
 |---|---|
 | 構造格子 | `RECTILINEAR_GRID` |
-| 四面体 (1 次 / 2 次 / 3 次以上) | `UNSTRUCTURED_GRID` (`VTK_TETRA` / `VTK_QUADRATIC_TETRA` / 頂点だけの `VTK_TETRA`) |
-| 六面体 / 角柱 (2 次以上は頂点だけの 1 次セル) | `UNSTRUCTURED_GRID` (`VTK_HEXAHEDRON` / `VTK_WEDGE`) |
+| 四面体 (1 次 / 2 次 / 3〜7 次) | `UNSTRUCTURED_GRID` (`VTK_TETRA` / `VTK_QUADRATIC_TETRA` / `VTK_LAGRANGE_TETRAHEDRON`) |
+| 六面体 (1 次 / 2 次の 20・27 節点 / 3〜7 次) | `UNSTRUCTURED_GRID` (`VTK_HEXAHEDRON` / `VTK_QUADRATIC_HEXAHEDRON`・`VTK_TRIQUADRATIC_HEXAHEDRON` / `VTK_LAGRANGE_HEXAHEDRON`) |
+| 角柱 (1 次 / 2 次の 15・18 節点 / 3〜7 次) | `UNSTRUCTURED_GRID` (`VTK_WEDGE` / `VTK_QUADRATIC_WEDGE`・`VTK_BIQUADRATIC_QUADRATIC_WEDGE` / `VTK_LAGRANGE_WEDGE`) |
 | ピラミッド | `UNSTRUCTURED_GRID` (`VTK_PYRAMID`) |
-| 断面 2 次元の三角形 (1 次 / 2 次 / 3 次以上) | `UNSTRUCTURED_GRID` (`VTK_TRIANGLE` / `VTK_QUADRATIC_TRIANGLE` / 頂点だけの `VTK_TRIANGLE`) |
+| 断面 2 次元の三角形 (1 次 / 2 次 / 3〜7 次) | `UNSTRUCTURED_GRID` (`VTK_TRIANGLE` / `VTK_QUADRATIC_TRIANGLE` / `VTK_LAGRANGE_TRIANGLE`) |
 
-種別の混在した格子では要素ごとのセル型になります。頂点だけのセルでも、節点の値 (POINT_DATA) は全節点に入ります。
+種別の混在した格子では要素ごとのセル型になります。高次の要素は**曲がった形と中間節点の値をそのまま**書きます
+(以前は 2 次の六面体・角柱と 3 次以上が頂点だけの直線のセルで、曲がった六面体では VTK が表示する場の勾配が 3.6% ずれていました)。
+ParaView の既定の表示は高次のセルを粗く描くので、曲がりを見るには表示の Nonlinear Subdivision Level を上げてください。
+高次のセルの節点の並びは Gmsh と違うので、VTK 自身に作らせた表 (`data/sample/vtk_order.txt`、VTK 9.0.3 と 9.7.3 で同じ) と
+`rlc_check.sh` の `[vtk cells]` で照合します。VTK の入った Python があれば (`OFE_VTK_PYTHON` で指定できる)、VTK に実際に読ませて
+形状関数で微分した −∇φ がソルバーの E と一致すること (`vtk_read_check.py`) も見ます。CI は HDF5 のジョブで走らせます。
 
 | 解析 | 節点スカラー | 要素ベクトル |
 |---|---|---|
@@ -1276,8 +1282,7 @@ CRS のパターンは四面体の連結から作ります (構造格子のよ�
   黙って飛ばさず setup で入力エラーにします。
 - 電極面は 10 節点三角形で、辺の 6 節点と面心まで固定します。3 次だけの四面体に 1 次・2 次の三角形が
   混ざる格子と、四面体が 3 次でない格子の 10 節点三角形は入力エラーです。
-- 場の出力の四面体は頂点だけの 1 次セル (VTK_TETRA) です (2 次の六面体と同じ理由:
-  VTK_LAGRANGE_TETRAHEDRON の並びを手元のツールで検証できない)。
+- 場の出力の四面体は `VTK_LAGRANGE_TETRAHEDRON` です (「場の出力」節を参照)。
 
 | 検査 | 結果 |
 |---|---|
@@ -1577,7 +1582,7 @@ gmsh 4.15.2 の tri10 の出力を重心座標で分類した実測の表 (`TRI3
 | R / L (10 MHz、t/δ = 2.4) vs coth の閉形式 | +6.7e-8 / +1.8e-7 |
 | 同じ頂点の 2 次格子 (gmsh の `-order 2`) | R +4.9e-4 / L +7.8e-6 (3 次が 7200 倍 / 43 倍良い) |
 | Gmsh 2.2 / 4.1 (同じ変換で出したもの) | `rlc.csv` が完全一致 |
-| 場の出力 | 面積・損失の恒等式。セルは頂点だけの三角形 (VTK_TRIANGLE) |
+| 場の出力 | 面積・損失の恒等式。セルは `VTK_LAGRANGE_TRIANGLE` |
 | 直接解法 (`direct = 1`) | 反復解法と `rlc.csv` が完全一致 |
 | 次数の混在 | 最高次数に上げて解く (1 次 + 3 次の `rlc.csv` が一様な 3 次と完全一致) |
 
