@@ -3634,6 +3634,14 @@ int hex_lattice(int a, int ix[3])
 	return ((HexNen == 27) ? 2 : 1);
 }
 
+// 上と同じ。serendipity の 20 節点も 2 次の格子の位置 (27 節点の先頭 20 個) を返す (場の出力のセルの並べ替え用)
+int hex_lattice2(int a, int ix[3])
+{
+	if (HexNen != 20) return hex_lattice(a, ix);
+	for (int c = 0; c < 3; c++) ix[c] = HEX2_XI[a][c] + 1;
+	return 2;
+}
+
 
 
 
@@ -4746,7 +4754,13 @@ int prism_lattice(int a, int al[4])
 		al[3] = a / 3;
 		return 1;
 	}
-	if (PrismNen != 18) return 0;
+	return ((PrismNen == 18) ? prism_lattice2(a, al) : 0);
+}
+
+// 上と同じ。serendipity の 15 節点も 2 次の格子の位置 (18 節点の先頭 15 個) を返す (場の出力のセルの並べ替え用)
+int prism_lattice2(int a, int al[4])
+{
+	if ((PrismNen != 15) && (PrismNen != 18)) return prism_lattice(a, al);
 	// tri6 の基底番号 (頂点 0, 1, 2、辺 (0,1) (1,2) (2,0)) -> 多重指数
 	static const signed char T6[6][3] = {{2, 0, 0}, {0, 2, 0}, {0, 0, 2}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}};
 	for (int c = 0; c < 3; c++) al[c] = T6[PRISM2_T[a]][c];
