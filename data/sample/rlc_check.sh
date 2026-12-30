@@ -9324,7 +9324,7 @@ if [ -s "$WORK/g2_f1.txt" ] && cmp -s "$WORK/g2_f1.txt" "$WORK/g2_f2.txt"; then 
 echo "  the last port of C L R == the same port of R alone : $g2_r"
 
 echo "[spice netlist] ofe_circuit.sp solved at its nodes == the matrices of rlc.csv ..."
-# 回路の側から見る検査。ngspice は CI に無いので、出力したネットリスト (R / L / C / K / V / H) を修正節点法で
+# 回路の側から見る検査。ngspice が無くても見られるように、出力したネットリスト (R / L / C / K / V / H) を修正節点法で
 # 解いて (awk、複素)、端子から見た行列が rlc.csv と一致することを見る。素子の名前や数は見ないので、
 # 素子を落とす・符号や向きを誤る・節点をつなぎ違えるのどれでも落ちる。
 cat > "$WORK/g3_spice.awk" <<'EOF'
@@ -9333,7 +9333,7 @@ cat > "$WORK/g3_spice.awk" <<'EOF'
 function node(s) { if (s in gnd) return 0; if (!(s in id)) id[s] = ++nn; return id[s] }
 function add(i, j, re, im) { if (i && j) { ar[i, j] += re; ai[i, j] += im } }
 function adm(p, q, re, im) { add(p, p, re, im); add(q, q, re, im); add(p, q, -re, -im); add(q, p, -re, -im) }
-BEGIN { gnd["GND"] = 1; m = split(ground, t, " "); for (i = 1; i <= m; i++) gnd[t[i]] = 1; nd = split(drive, d, " ") }
+BEGIN { gnd["REF"] = 1; m = split(ground, t, " "); for (i = 1; i <= m; i++) gnd[t[i]] = 1; nd = split(drive, d, " ") }
 { sub(/\r$/, "") }	# Windows の改行
 /^[*.]/ || (NF == 0) { next }
 { ne++; el[ne] = $1; ty[ne] = substr($1, 1, 1)
@@ -9381,6 +9381,32 @@ g3_run() {	# g3_run <名前> : $WORK/<名前>.ofe を解いて ofe_post まで (
 g3_ok() {	# g3_ok <ラベル> <awk の条件が真なら 1> [値]
 	if [ "$2" = 1 ]; then echo "  $1 : ${3:-} -> OK"; else echo "  $1 : ${3:-} -> NG"; status=1; fi
 }
+# 同じネットリストを本物の ngspice でも解く (あるときだけ。CI は HDF5 のジョブに入れてある)。上の awk は端子や節点の名前の意味を
+# 知らないので、名前の不具合は ngspice でしか見えない : 基準端子が GND だったときは ngspice が全体の節点 0 とみなし、
+# REF を 7 ohm で浮かせた回路だけがずれた (実測 1000 倍以上)。端子を 0 につなぐだけの検査では等価
+g3_ngspice=$(command -v ngspice || true)
+[ -n "$g3_ngspice" ] || echo "  ngspice is not installed : the netlists are solved by awk alone (skipped)"
+g3_ng() {	# g3_ng <ラベル> <f> <drive> <ground> : g3_z.txt (awk の答え) と比べる。REF は節点 com で、com - 0 間に 7 ohm
+	[ -n "$g3_ngspice" ] || return 0
+	: > "$WORK/g3_ng.txt"
+	for g3_a in $3; do
+		tr -d '\r' < "$WORK/ofe_circuit.sp" | awk -v f="$2" -v drive="$3" -v ground="$4" -v a="$g3_a" '
+			{ print } /^\.SUBCKT/ { for (i = 3; i <= NF; i++) pin[++np] = $i }
+			BEGIN { m = split(ground, t, " "); for (i = 1; i <= m; i++) g[t[i]] = 1; g["REF"] = 1 }
+			END { x = "X1"; for (i = 1; i <= np; i++) x = x " " ((pin[i] in g) ? "com" : "p_" pin[i]); print x " OFE_CIRCUIT"
+			      print "Rcom com 0 7"; print "Idrv com p_" a " DC 0 AC 1"
+			      for (i = 1; i <= np; i++) if (!(pin[i] in g)) print "Rleak" i " p_" pin[i] " com 1e15"
+			      print ".control"; print "ac lin 1 " f " " f; print "set numdgt=12"
+			      nd = split(drive, d, " "); for (i = 1; i <= nd; i++) print "print v(p_" d[i] ",com)"
+			      print "quit"; print ".endc"; print ".end" }' > "$WORK/g3_ng.cir"
+		(cd "$WORK" && "$g3_ngspice" -b g3_ng.cir 2>&1 || true) | awk -v a="$g3_a" '/^v\(p_/ { sub(/.*= */, ""); sub(/,/, " "); print ++b, substr(a, length(a)), $1, $2 }' >> "$WORK/g3_ng.txt"
+	done
+	res=$(awk 'NR == FNR { r[$1, $2] = $3; x[$1, $2] = $4; s = $3 * $3 + $4 * $4; if (s > m) m = s; n++; next }
+		{ dr = $3 - r[$1, $2]; dx = $4 - x[$1, $2]; e = dr * dr + dx * dx; if (e > em) em = e; k++ }
+		END { if (!(m > 0)) { print "NG (no reference)"; exit } e = sqrt(em / m); printf "%s (%d entries, max diff %.1e)", ((n > 0) && (k == n) && (e <= 1e-7)) ? "OK" : "NG", k, e }' "$WORK/g3_z.txt" "$WORK/g3_ng.txt")
+	echo "  $1 : ngspice with REF on a floating node == awk : $res"
+	case "$res" in NG*) status=1 ;; esac
+}
 g3_z() {	# g3_z <ラベル> <np> <f> <drive> <ground> <R の名前> <L の名前> <長さ> <許容> : Z = (R + jωL) 長さ
 	g3_w=$(awk -v f="$3" 'BEGIN{ printf "%.15e", 2 * 3.14159265358979324 * f }')
 	awk -v w="$g3_w" -v drive="$4" -v ground="$5" -f "$WORK/g3_spice.awk" "$WORK/ofe_circuit.sp" > "$WORK/g3_z.txt"
@@ -9396,6 +9422,7 @@ g3_z() {	# g3_z <ラベル> <np> <f> <drive> <ground> <R の名前> <L の名前
 		END { printf "%s (%d entries, max err %.1e)", (n == np * np && !bad && e <= tol) ? "OK" : "NG", n, e }' "$WORK/rlc.csv" "$WORK/g3_z.txt")
 	echo "  $1 : $res"
 	case "$res" in NG*) status=1 ;; esac
+	g3_ng "$1" "$3" "$4" "$5"
 }
 
 # (a) 抵抗のある帰路と誘電損を持つ結合線路 (2 ポート、3 段)。Rs の非対角 (帰路の共有) と G の非対角が回路に入ること
@@ -9409,6 +9436,8 @@ conductorsigma = 0 5.8e5\
 conductorsigma = 1 5.8e7\
 conductorsigma = 2 2.9e7/' "$WORK/g3_cm0.ofe" > "$WORK/g3_cm.ofe"
 g3_run g3_cm
+g3_n=$(tr -d '\r' < "$WORK/ofe_circuit.sp" | awk '/^[*.]/ { next } { for (i = 2; i <= 3; i++) if ((tolower($i) == "gnd") || ($i == "0")) n++ } END { print n + 0 }')
+g3_ok "no element of the subcircuit is tied to the global ground (gnd / 0)" "$([ "$g3_n" = 0 ] && echo 1)" "$g3_n"
 # 直列 : 出口を接地し 1 kHz (並列分は 1e-4 以下)。R_ii で割った誤差なので、非対角が無ければ 0.5 以上になる
 g3_z "2 lossy lines over a resistive ground : series Z == (Rs + jwL) l" 2 1e3 "IN1 IN2" "OUT1 OUT2" Rs L 5e-2 1e-3
 # 並列 : 入口を開放し w = 0。(Z G l)_ij = 単位行列
@@ -9420,6 +9449,7 @@ g3_shunt() {	# g3_shunt <ラベル>
 		      printf "%s (err %.1e, G12 = %.3e)", (NR == 4 && g12 < 0 && e <= 1e-3) ? "OK" : "NG", e, g12 }' "$WORK/g3_z.txt")
 	echo "  $1 : shunt Z == inv(G l) : $res"
 	case "$res" in NG*) status=1 ;; esac
+	g3_ng "$1" 1e-3 "OUT1 OUT2" ""
 }
 g3_shunt "the same lines"
 # C を解かない (線路間の節点名を C の分岐の中で作っていると壊れる)
