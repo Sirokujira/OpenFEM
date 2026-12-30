@@ -1019,6 +1019,7 @@ static int solve_magnetostatic(FILE *fp_log)
 				if (!converged) {
 					fprintf(fp_log, "*** warning : hysteresis iteration did not converge "
 						"(step %d, residual = %.3e)\n", is + 1, rnorm);
+					if (!JaVector && ja_present()) fprintf(fp_log, "*** the scalar J-A model needs a field that keeps its direction : try javector = 1\n");
 					if (JaHfail > 0) {
 						fprintf(fp_log, "*** the J-A model could not follow the B change of this step at %d points : use more steps\n", JaHfail);
 					}

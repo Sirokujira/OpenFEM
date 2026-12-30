@@ -83,8 +83,8 @@ static void ja_alloc(int hysteresis, int64_t ncell)
 		JaDn = (double *)malloc(njasz * 3);
 		memset(JaD,  0, njasz * 3);		// 0 : 方向未確定 (未磁化)
 		memset(JaDn, 0, njasz * 3);
-		if (JaVector || (ja_transverse() && !MeshMode)) {
-			// ベクトル J-A と、B-H 曲線を混ぜたスカラーの J-A (構造格子) は固定点の行列がテンソル
+		if (JaVector || !MeshMode) {
+			// ベクトル J-A と構造格子のスカラーの J-A は固定点の行列がテンソル (三角形は積分点ごとの JqTen を使う)
 			JaNu6 = (double *)calloc((size_t)ncell * 6, sizeof(double));
 		}
 		if (JaVector) {

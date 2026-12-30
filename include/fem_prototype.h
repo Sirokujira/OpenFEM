@@ -202,7 +202,6 @@ double bh_b_of_h(const material_t *, int, double);
 int bh_axes(int);
 int mu_aniso(const material_t *);
 int mu_aniso_present(void);
-int ja_transverse(void);
 void bh_eff_init(const material_t *, int, double *);
 double bh_eff_update(const material_t *, int, const double [3], const double [3], const double *, double *, double *);
 void bh_eff_nu6(int, const double *, double [6]);
@@ -216,7 +215,7 @@ void assemble_ja(const double *, double *, double *);
 int ja_present(void);
 int ja_same_state(const double *, const double **, int);
 void ja_reuse_log(FILE *);
-void ja_eval(const ja_t *, double, double, double, double, double *, double *, double *);
+void ja_eval(const ja_t *, double, double, double, double, double *, double *, double *, double *);
 void ja_eval_vec(const ja_t *, const double [2], const double [2], const double [2], const double [2], const double [2], double [2], double [2], double [2][2]);
 void ja_eval_vec3(const ja_t *, const double [3], const double [3], const double [3],
 	const double [3], const double [3], double [3], double [3], double [6]);
