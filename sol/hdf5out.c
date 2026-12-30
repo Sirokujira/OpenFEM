@@ -367,7 +367,7 @@ static int write_mesh(void)
 
 	// 並べ替えの作業配列 (節点スカラーと要素ベクトルの大きい方)
 	NPack = ((nn > (nc * 3)) ? nn : (nc * 3));
-	Pack = (double *)malloc((size_t)NPack * sizeof(double));
+	Pack = (double *)try_malloc((size_t)NPack * sizeof(double));
 	if (Pack == NULL) ierr = 1;
 
 	MeshDone = 1;

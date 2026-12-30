@@ -71,6 +71,7 @@ set(SOL_SOURCES
     sol/solve.c
     sol/thermal.c
     sol/matutil.c
+    sol/memutil.c
     sol/unstruct.c
     sol/edge.c
     sol/eddy3d.c

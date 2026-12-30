@@ -552,6 +552,13 @@ sh data/sample/rlc_check.sh "$PWD/bin/ofe" "$PWD/bin/ofe_post" /tmp/rlc-check
   `input_warn()` は main がもう一度 `ofe.log` に写す。
 - **格子の読み込みで要素を黙って飛ばさないこと。** 読めない行・知らない型・裏返った要素は理由を出して止める (穴のあいた格子の
   誤答が normal end で出る)。裏返りは組み立てと同じ積分点の det J の符号で見る (`elem_sign_check()`)。
+- **メモリの確保は `malloc` / `calloc` / `realloc` をそのまま書けばよい** (`fem.h` のマクロで `sol/memutil.c` を通り、足りなければ必要量を
+  書いて終了コード 1 で止まる。MPI は `mpi_abort` で全 rank を止める)。NULL の検査は要らない。失敗しても続ける・自分で片付ける箇所だけ
+  `try_malloc` 等を使う (素の `malloc` に NULL の検査を書いても届かない)。**大きさの計算は確保の前に桁あふれを見ること**
+  (分割数の合計・3 方向の積。`int64_t` の積もあふれるので double で比べる)。
+- **反復解法のループは残差が有限でなければその場で抜けること** (`isfinite`。NaN は `resid < converg` も `pq <= 0` も偽なので上限まで回る)。
+- **サニタイザは CI の Linux ジョブが全サンプルで回す** (`sanitize_check.sh`、ASan + UBSan と MSan)。答えが合っていても見つかる誤りの防波堤なので、
+  サンプルを足せば自動で対象になる。MSan は OpenMP を切ったビルドで (libgomp の書き込みを誤検出する)。
 - **答えを変えない高速化は、省いた回数をログに出して assert する** (`JaReuse` / `JaNzero` / `conduction solves`)。壊れても答えが
   同じなので、回数以外では検出できない。
 - 新機能には data/sample/ の検証ケース (できれば解析解付き) と

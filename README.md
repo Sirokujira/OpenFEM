@@ -2295,6 +2295,7 @@ awk の参照は時間を連続にした ∮H dB (2.30e−7 J) ではなく、FE
 | `sol/solver_cocg.c` | COCG (複素対称、渦電流解析用。線形の交流の発熱の反復では前の解から始める) |
 | `sol/solve.c` | 各解析の駆動、回路パラメータの抽出、静磁場解析 |
 | `sol/matutil.c` | 小行列の逆行列 (Gauss-Jordan) |
+| `sol/memutil.c` | メモリの確保 (足りなければ必要量を書いて止まる) |
 | `sol/outputRLC.c` | ログ出力と `ofe.out` の書き出し |
 | `include/` | 共有ヘッダ (`fem.h`, `fem_prototype.h`) |
 
@@ -2475,6 +2476,12 @@ end
 ```bash
 sh data/sample/rlc_check.sh "$PWD/bin/ofe" "$PWD/bin/ofe_post" /tmp/rlc-check   # 実行ファイルは絶対パスで渡す
 ```
+
+範囲外アクセス・未定義動作・未初期化の値は、サニタイザ付きのビルドで全サンプルを流して見ます (`data/sample/sanitize_check.sh`、CI の Linux
+ジョブが ASan + UBSan と MSan で実行)。
+
+解けないときは終了コード 1 で止まります。入力の誤りとメモリ不足 (`*** out of memory : cannot allocate ... MB`) は画面に理由を出し、
+収束しなかったときは画面に `*** solver error : see the end of ofe.log for the reason` と出して、理由を `ofe.log` の末尾に書きます。
 
 ## 非線形磁性体と渦電流 (`bh` + `analysis = F` / `A`)
 

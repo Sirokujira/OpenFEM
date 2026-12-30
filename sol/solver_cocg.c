@@ -256,6 +256,7 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 			fprintf(fp_log, "  %-10s %8d %13.5e\n", label, iter, resid);
 			fflush(fp_log);
 		}
+		if (!isfinite(resid)) break;	// NaN / 桁あふれ。続けても戻らないので上限まで回さない (小さい格子で分単位かかっていた)
 		if (resid < converg) {
 			converged = 1;
 			break;

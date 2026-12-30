@@ -354,7 +354,7 @@ static int chol_factor(chol_t *F, const crs_t *A,
 		&perm, &ip, &first, &sp, fp_log, label);
 	if (nprof < 0) return -1;
 
-	double *L = (double *)calloc((size_t)nprof, sizeof(double));
+	double *L = (double *)try_calloc((size_t)nprof, sizeof(double));
 	if (L == NULL) {
 		printf("%s\n", "*** direct solver : out of memory");
 		free(perm); free(ip); free(first); free(sp);
@@ -557,12 +557,12 @@ static int solver_direct_c_core(const crs_t *K, const crs_t *M, double omega,
 		&perm, &ip, &first, &sp, fp_log, label);
 	if (nprof < 0) return -1;
 
-	double *Lr = (double *)calloc((size_t)nprof, sizeof(double));
-	double *Li = (double *)calloc((size_t)nprof, sizeof(double));
-	double *dr = (double *)malloc((size_t)n * sizeof(double));
-	double *di = (double *)malloc((size_t)n * sizeof(double));
-	double *tr = (double *)malloc((size_t)n * sizeof(double));
-	double *ti = (double *)malloc((size_t)n * sizeof(double));
+	double *Lr = (double *)try_calloc((size_t)nprof, sizeof(double));
+	double *Li = (double *)try_calloc((size_t)nprof, sizeof(double));
+	double *dr = (double *)try_malloc((size_t)n * sizeof(double));
+	double *di = (double *)try_malloc((size_t)n * sizeof(double));
+	double *tr = (double *)try_malloc((size_t)n * sizeof(double));
+	double *ti = (double *)try_malloc((size_t)n * sizeof(double));
 	if ((Lr == NULL) || (Li == NULL) || (dr == NULL) || (di == NULL)
 	 || (tr == NULL) || (ti == NULL)) {
 		printf("%s\n", "*** direct solver : out of memory");

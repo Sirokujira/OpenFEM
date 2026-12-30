@@ -2044,6 +2044,7 @@ int solver_cg_edge(const crs_t *A, const crs_t *N, const double *b, double *x,
 		if ((fp_log != NULL) && (nout > 0) && ((iter % nout) == 0)) {
 			fprintf(fp_log, "  %-12s %8d %13.5e\n", label, iter, resid);
 		}
+		if (!isfinite(resid)) break;	// NaN / 桁あふれ。続けても戻らないので上限まで回さない (小さい格子で分単位かかっていた)
 		if (resid < converg) {
 			converged = 1;
 			break;

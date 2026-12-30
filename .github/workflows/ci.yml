@@ -42,6 +42,20 @@ jobs:
           set -o pipefail
           sh data/sample/rlc_check.sh "$GITHUB_WORKSPACE/bin/ofe" "$GITHUB_WORKSPACE/bin/ofe_post" /tmp/rlc-check 2>&1 | tee /tmp/rlc.log || { echo "---- failed checks (summary) ----"; grep -E "NG|FAIL|failed|not found|\*\*\*" /tmp/rlc.log | grep -v -E ": OK|-> OK" | cut -c1-300 | tail -40; exit 1; }
 
+      - name: Memory errors / undefined behaviour — every sample with ASan + UBSan, then MSan
+        # 別のディレクトリに作る (bin/ は配布するバイナリ)。MSan は libgomp を誤検出するので OpenMP を切る
+        run: |
+          mkdir -p /tmp/san && cp -r CMakeLists.txt sol src post include /tmp/san/ && cd /tmp/san
+          cmake -B a -DCMAKE_BUILD_TYPE=None -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_C_FLAGS="-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build a -j"$(nproc)" && mv bin asan
+          cmake -B m -DCMAKE_BUILD_TYPE=None -DWITH_OPENMP=OFF -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-O2 -g -fsanitize=memory"
+          cmake --build m -j"$(nproc)" && mv bin msan
+          cd "$GITHUB_WORKSPACE"
+          sh data/sample/sanitize_check.sh /tmp/san/asan/ofe /tmp/san/asan/ofe_post /tmp/san/wa
+          sh data/sample/sanitize_check.sh /tmp/san/msan/ofe /tmp/san/msan/ofe_post /tmp/san/wm
+
       - name: Upload binaries (artifact)
         uses: actions/upload-artifact@v4
         with:
