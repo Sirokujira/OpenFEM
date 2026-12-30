@@ -328,6 +328,7 @@ static void write_spice(const result_t *res)
 	}
 	if (res->freq > 0) fprintf(fp, "* shunt G evaluated at %.6e [Hz]\n", res->freq);
 	if (pul) fprintf(fp, "* line length = %.6e [m], sections = %d\n", res->length, ns);
+	fprintf(fp, "* REF is the reference conductor (conductor 0); it may be tied to any node\n");
 	fprintf(fp, "*\n");
 
 	fprintf(fp, ".SUBCKT OFE_CIRCUIT");
@@ -339,15 +340,17 @@ static void write_spice(const result_t *res)
 			fprintf(fp, " OUT%d", i + 1);
 		}
 	}
-	fprintf(fp, " GND\n");
+	// 基準端子の名前に GND を使わないこと : ngspice などは gnd を回路全体の節点 0 として扱い、サブサーキットの端子でも
+	// 黙って無視する (端子を 0 以外につなぐと電流が全体の接地に流れ、直列のインピーダンスが 1000 倍以上ずれた、実測)
+	fprintf(fp, " REF\n");
 
 	if (!pul) {
-		// 集中定数 : ポート - GND 間、ポート間の C と R
+		// 集中定数 : ポート - REF 間、ポート間の C と R
 		for (int i = 0; i < np; i++) {
 			double sum = 0;
 			for (int j = 0; j < np; j++) sum += res->c[(i * np) + j];
 			if (res->haveC && (sum > 0)) {
-				fprintf(fp, "C%d_G IN%d GND %.6e\n", i + 1, i + 1, sum);
+				fprintf(fp, "C%d_G IN%d REF %.6e\n", i + 1, i + 1, sum);
 			}
 		}
 		for (int i = 0; i < np; i++) {
@@ -367,7 +370,7 @@ static void write_spice(const result_t *res)
 				double sum = 0;
 				for (int j = 0; j < np; j++) sum += res->g[(i * np) + j];
 				if (sum > 0) {
-					fprintf(fp, "R%d_G IN%d GND %.6e\n", i + 1, i + 1, 1 / sum);
+					fprintf(fp, "R%d_G IN%d REF %.6e\n", i + 1, i + 1, 1 / sum);
 				}
 			}
 			for (int i = 0; i < np; i++) {
@@ -380,7 +383,7 @@ static void write_spice(const result_t *res)
 			}
 		}
 		if (res->haveF) {
-			// 3 次元渦電流 (A) : ポート - GND 間の直列 R(f) + L(f)、V = (R + jωL) I
+			// 3 次元渦電流 (A) : ポート - REF 間の直列 R(f) + L(f)、V = (R + jωL) I
 			for (int i = 0; i < np; i++) {
 				const double rii = res->rf[(i * np) + i];
 				const double lii = res->lf[(i * np) + i];
@@ -393,7 +396,7 @@ static void write_spice(const result_t *res)
 				if ((rii > 0) || (lii > 0)) {
 					char na[64];
 					sprintf(na, "IN%d", i + 1);
-					write_series(fp, res, i, 0, 1.0, na, "GND");
+					write_series(fp, res, i, 0, 1.0, na, "REF");
 				}
 			}
 			for (int i = 0; i < np; i++) {
@@ -424,14 +427,14 @@ static void write_spice(const result_t *res)
 				double sum = 0;
 				for (int j = 0; j < np; j++) sum += res->c[(i * np) + j];
 				if (res->haveC && (sum > 0)) {
-					fprintf(fp, "C%d_%d %s GND %.6e\n", i + 1, s + 1, nb, sum * len);
+					fprintf(fp, "C%d_%d %s REF %.6e\n", i + 1, s + 1, nb, sum * len);
 				}
 				if (res->haveR) {
 					double gsum = 0;
 					for (int j = 0; j < np; j++) gsum += res->g[(i * np) + j];
 					if (gsum > 0) {
 						// 並列コンダクタンス G は抵抗 1/G で表す
-						fprintf(fp, "RG%d_%d %s GND %.6e\n", i + 1, s + 1, nb, 1 / (gsum * len));
+						fprintf(fp, "RG%d_%d %s REF %.6e\n", i + 1, s + 1, nb, 1 / (gsum * len));
 					}
 				}
 			}
