@@ -4821,7 +4821,7 @@ for o in 5 6; do
 	(cd "$WORK" && "$OFE" -n 2 h67m.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1) || true
 	if [ "$o" = 6 ]; then
 		# 種別の混在では要素の自由度を最大 (六面体) にそろえる。詰め物の 0 を計算していないこと (答えは同じで 10 倍遅くなるだけ)
-		res=$(awk '/padded size/ { v = $4 } END { printf "%s (%s %%)", ((v != "") && (v + 0 < 25)) ? "OK" : "NG", v }' "$WORK/ofe.log" 2> /dev/null)
+		res=$(awk '/padded size/ { v = $4 } END { printf "%s (%s %%)", ((v != "") && (v + 0 < 25)) ? "OK" : "NG", v }' "$WORK/ofe.log" 2> /dev/null || true)
 		echo "  A, mixed tet + hex + prism bar, order 6 : the padding of the element matrices is skipped : ${res:-NG (no log)}"
 		case "$res" in OK*) ;; *) status=1 ;; esac
 	fi
@@ -5108,13 +5108,14 @@ tacd_run tacd_in.ofe 1
 compare "AC heating, order-6 hexahedra, alpha = 0, direct : R == the 1-D exact solution [ohm]" "$(th_r)" "$(awk -v f=1e5 -f "$SRC/bar_eddy_z.awk" | awk '{print $1}')" 1e-6
 th_energy "AC heating, order-6 hexahedra, direct"
 # 7 次の種別混在 : 行列の条件が悪く、R が分解の丸めで 1e-9 前後揺れる。**熱の反復の許容を分解の真の残差から決めないと終わらない**
-# (許容 1e-10 のままだと 100 秒でも終わらなかった、実測)。α = 3.9e-3 の外側の反復の回数を見る (実測 8 回、6 次も 8 回。最後の 1〜2 回は丸めの揺れで
-# 決まるので上限は 15)
+# (許容 1e-10 のままだと、偶然その下に入るまで続く : 7.5 A で 13 回、30 A では 15 回でも終わらない、実測)。
+# 温度がほとんど上がらない 7.5 A で外側の反復の回数を見る (実測 3 回、上限 8)
 grep -v '^#' "$SRC/thermal_ac.ofe" | awk '/^mesh/{print "mesh = bar_mix_tri7c.msh"; next} {print}' > "$WORK/tacd_in.ofe"
-awk '/^analysis/ { print "gauge = 1"; print "direct = 1" } {print}' "$WORK/tacd_in.ofe" > "$WORK/tacd.ofe"
+# 時間でなく反復の上限 (8 回) で止める (macOS に timeout コマンドは無い)
+awk '/^analysis/ { print "gauge = 1"; print "direct = 1" } /^thermal/ { print "thermal = 7.5 8"; next } {print}' "$WORK/tacd_in.ofe" > "$WORK/tacd.ofe"
 rm -f "$WORK/ofe.log"
-(cd "$WORK" && timeout 200 "$OFE" -n 2 tacd.ofe > /dev/null 2>&1) || true
-res=$(awk 'NF == 4 && $1 ~ /^[0-9]+$/ && $4 ~ /e[-+]/ { n = $1 } /normal end/ { e = 1 } END { printf "%s (%d iterations)", (e && (n > 1) && (n <= 15)) ? "OK" : "NG", n }' "$WORK/ofe.log" 2> /dev/null)
+(cd "$WORK" && "$OFE" -n 2 tacd.ofe > /dev/null 2>&1) || true
+res=$(awk 'NF == 4 && $1 ~ /^[0-9]+$/ && $4 ~ /e[-+]/ { n = $1 } /normal end/ { e = 1 } END { printf "%s (%d iterations)", (e && (n > 1) && (n <= 8)) ? "OK" : "NG", n }' "$WORK/ofe.log" 2> /dev/null || true)
 echo "  AC heating, order-7 mixed mesh, direct : the outer iteration stops at the accuracy of the factorization : ${res:-NG (no log)}"
 case "$res" in OK*) ;; *) status=1 ;; esac
 # (4) 弾くべき入力
