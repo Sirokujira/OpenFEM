@@ -239,7 +239,9 @@ void sldl_free(sldl_t *);
 // amg.c
 int amg_use(int64_t);
 int amg_setup(const crs_t *, const crs_t *, double, const unsigned char *, FILE *, const char *);
-void amg_apply(const double *, double *);
+void amg_apply(int64_t, const double *, double *);
+void amg_apply_c(int64_t, const double *, const double *, double *, double *);
+void hx_register(double);
 void amg_close(void);
 void amg_count(int);
 void amg_report(FILE *);

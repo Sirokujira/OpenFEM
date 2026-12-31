@@ -224,6 +224,7 @@ static void assemble_eddy3d_sig(crs_t *Kr, crs_t *Ki, double omega, const double
 
 	const int ne = NEdge;
 	const int nelem = edge_elem_count();
+	hx_register(omega);
 	const int nax = ((nuelem != NULL) ? bh_axes(0) : 1);		// 3 なら要素ごとに軸ごとの ν (nuelem[e * 3 + d])
 
 	for (int e = 0; e < nelem; e++) {
@@ -1037,6 +1038,7 @@ static void assemble_eddy3d_tr(crs_t *K, crs_t *M, double dt, int skipja)
 {
 	crs_zero(K);
 	crs_zero(M);
+	hx_register(1);
 	const int ne = NEdge;
 	const int nelem = edge_elem_count();
 	for (int e = 0; e < nelem; e++) {

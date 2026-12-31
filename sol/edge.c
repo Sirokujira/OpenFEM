@@ -265,6 +265,7 @@ int64_t edge_id(int32_t a, int32_t b)
 
 void edge_free(void)
 {
+	hx_register(-1);
 	free(EdgePtr);
 	free(EdgeTo);
 	free(EdgeFrom);

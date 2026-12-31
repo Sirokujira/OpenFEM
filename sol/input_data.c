@@ -2202,14 +2202,14 @@ int input_data(FILE *fp)
 				"the electro-thermal coupling)");
 		}
 	}
-	// 反復解法の前処理。直接解法とは両立しない (どちらを使うのか分からない)。節点の系を反復で解かない解析では効かない
+	// 反復解法の前処理。直接解法とは両立しない (どちらを使うのか分からない)。反復で解かない P では効かない (A / E は格子の次数に依るので setup() で見る)
 	// (構造格子・非構造格子の両方に効くように、非構造格子の早期 return より前に置く)
 	if (Multigrid && Direct) {
 		printf("%s\n", "*** multigrid = 1 (a preconditioner of the iterative solver) cannot be combined with direct = 1");
 		return 1;
 	}
-	if (Multigrid && !ThermalOn && !(Analysis & (ANALYSIS_C | ANALYSIS_L | ANALYSIS_R | ANALYSIS_M | ANALYSIS_F))) {
-		input_warn("multigrid has no effect with analysis A / E / P (it is a preconditioner for systems with nodal unknowns)");
+	if (Multigrid && !ThermalOn && !(Analysis & (ANALYSIS_C | ANALYSIS_L | ANALYSIS_R | ANALYSIS_M | ANALYSIS_F | ANALYSIS_A | ANALYSIS_E))) {
+		input_warn("multigrid has no effect with analysis P");
 	}
 	// 電流の波形は時間発展でしか意味が無い (定常では t が無い)
 	if ((WaveN > 0) && !TransientOn) {

@@ -57,6 +57,7 @@
 #                    小さいこと + ゲージ固定なしの A を弾くこと
 #   multigrid      : 反復解法のマルチグリッドの前処理。反復回数が格子の細かさ・薄い層・次数に
 #                    ほとんど依らないこと + 答えが対角の前処理と同じこと + 弾く / 警告の両方向
+#                    (辺要素の A の Hiptmair-Xu の前処理も)
 #   gmsh 4.1       : 同じ形状を Gmsh 2.2 と 4.1 で書いた結果が完全一致すること (3.0 は [gmsh binary] の節)
 #                    (+ $Entities 欠落と、ヘッダだけバイナリを名乗る
 #                    ファイルを弾くこと)
@@ -755,12 +756,13 @@ mg_diff() {	# mg_diff <a> <b> : 数字ごとの相対差の最大 (数の個数�
 }
 mg_check() {	# mg_check <ラベル> <入力> <平均の反復回数の上限> <使った階層の数 (- なら見ない)> [<比べるファイル>]
 	f=${5:-rlc.csv}
-	awk '/^analysis/ { print "multigrid = 1" } { print }' "$2" > "$WORK/mg1.ofe"
+	# 前処理が壊れて収束しないときに既定の上限まで回さない
+	awk '/^analysis/ { print "multigrid = 1" } /^solver =/ { $3 = 2000 } { print }' "$2" > "$WORK/mg1.ofe"
 	cp "$2" "$WORK/mg0.ofe"
 	rm -f "$WORK/mg0.out" "$WORK/mg1.out"
 	for k in 0 1; do
 		rm -f "$WORK/ofe.log" "$WORK/$f"
-		(cd "$WORK" && "$OFE" -n 2 mg$k.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1 && cp "$f" mg$k.out) || true
+		(cd "$WORK" && "$OFE" -n 2 mg$k.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1 && sed 's/,[0-9]*$//' "$f" > mg$k.out) || true	# 末尾の整数の列は反復回数
 	done
 	d=$(mg_diff "$WORK/mg0.out" "$WORK/mg1.out" 2> /dev/null || true)
 	res=$(awk -v cap="$3" -v h="$4" -v d="$d" '/^multigrid :/ { nh = $3; it = $7 }
@@ -798,20 +800,52 @@ awk '/^analysis/ { print "multigrid = 1"; print "direct = 1" } { print }' "$SRC/
 if (cd "$WORK" && "$OFE" -n 2 mgx.ofe > mgx.txt 2>&1); then echo "  multigrid with direct : accepted -> NG" >&2; status=1
 elif grep -q "cannot be combined with direct = 1" "$WORK/mgx.txt"; then echo "  multigrid with direct : rejected -> OK"
 else echo "  multigrid with direct : wrong message -> NG" >&2; status=1; fi
-# 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く)
-for c in "bar_eddy 1" "box_tet 0" "thermal_ac 0"; do
+# 辺要素の A-φ (1 次) : Hiptmair-Xu の補助空間の前処理。誤りはここでも反復回数にだけ出る
+#   (a) 棒の格子を 2 倍に細かくしても増えない (対角の前処理では 403 回 -> 803 回)
+#   (b) 空気層 (σ = 0) と、10^4 倍高い周波数 (質量が勝つ系。対角の前処理では 2 万回でも収束しない)
+#   (c) 六面体・角柱・ピラミッドの混在、過渡解析 (実対称の系)、B-H、交流の発熱
+sed 's/^frequency = .*/frequency = 1e4/' "$SRC/bar_eddy.ofe" > "$WORK/mga1.ofe"
+python3 "$SRC/mkmesh.py" bar "$WORK/mga_bar2.msh" --nx 48 --ny 4 --nz 48 > /dev/null 2>&1 || true
+sed 's/^mesh = .*/mesh = mga_bar2.msh/' "$WORK/mga1.ofe" > "$WORK/mga2.ofe"
+mg_check "bar_eddy (A, order-1 tetrahedra)" "$WORK/mga1.ofe" 55 1
+if [ -s "$WORK/mga_bar2.msh" ]; then mg_check "bar_eddy, every cell halved (85 k unknowns)" "$WORK/mga2.ofe" 58 1
+else echo "  bar_eddy, every cell halved : skipped (no python3)"; fi
+mg_check "bar_air (A with a non-conducting layer)" "$SRC/bar_air.ofe" 50 1
+mg_check "bar_hexprism (A, mixed hexahedra and prisms)" "$SRC/bar_hexprism.ofe" 47 1
+sed 's/^mesh = .*/mesh = bar_pyr_a.msh/' "$WORK/mga1.ofe" > "$WORK/mga3.ofe"
+mg_check "bar_pyr (A, pyramids)" "$WORK/mga3.ofe" 42 1
+awk '/^frequency/ { next } /^analysis/ { print "transient = 1e-5 20" } { print }' "$SRC/bar_eddy.ofe" > "$WORK/mga4.ofe"
+mg_check "bar_eddy (A, transient : one hierarchy for all steps)" "$WORK/mga4.ofe" 48 1 ofe_transient.csv
+mg_check "bar_air_bh (A, nonlinear)" "$SRC/bar_air_bh.ofe" 49 -
+mg_check "thermal_ac (A, AC heating)" "$SRC/thermal_ac.ofe" 26 -
+awk '/^analysis/ { print "multigrid = 1" } /^solver =/ { $3 = 2000 } { print }' "$SRC/bar_air.ofe" | sed 's/^frequency = .*/frequency = 1e8/' > "$WORK/mga5.ofe"
+(cd "$WORK" && "$OFE" -n 2 mga5.ofe > /dev/null 2>&1) || true
+res=$(awk '/^  port1 / { it = $2; c = $4 } END { printf "%s (%s iterations <= 130)", ((c == "converged") && (it + 0 <= 130)) ? "OK" : "NG", it }' "$WORK/ofe.log" 2> /dev/null || true)
+echo "  bar_air at 100 MHz : ${res:-NG (no log)}"
+case "$res" in OK*) ;; *) status=1 ;; esac
+# 前の解から始める交流の発熱 : 内側の許容を詰め忘れると外側の反復が揺れで止まらない (27 回 -> 38 回、答えは同じ)
+awk '/^thermal =/ { print "thermal = 940"; next } /^frequency/ { print "frequency = 1e7"; next } /^analysis/ { print "multigrid = 1" }
+	/^solver =/ { print "solver = 2000 1000 1e-9"; next } { print }' "$SRC/thermal_ac.ofe" > "$WORK/mga6.ofe"
+(cd "$WORK" && "$OFE" -n 2 mga6.ofe > /dev/null 2>&1) || true
+res=$(awk '/converged in/ { it = $3 } END { printf "%s (%s outer iterations <= 31)", ((it != "") && (it + 0 <= 31)) ? "OK" : "NG", it }' "$WORK/ofe.log" 2> /dev/null || true)
+echo "  thermal_ac at 10 MHz, 940 A (warm start) : ${res:-NG (no log)}"
+case "$res" in OK*) ;; *) status=1 ;; esac
+# 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く。E は Hiptmair の節点の補助系で効く)
+for c in "bar_eddy 0" "bar_eddy 1 gauge" "bar_tet2 1" "nodal_test_p1 1" "edge_test 0" "box_tet 0" "thermal_ac 0"; do
 	set -- $c
-	awk '/^analysis/ { print "multigrid = 1" } { print }' "$SRC/$1.ofe" > "$WORK/mgx.ofe"
+	src="$SRC/$1.ofe"
+	[ -f "$src" ] || { sed "s/^mesh = .*/mesh = $1.msh/" "$SRC/bar_eddy.ofe" > "$WORK/mgy.ofe"; src="$WORK/mgy.ofe"; }
+	awk -v g="${3:-}" '/^analysis/ { print "multigrid = 1"; if (g != "") print "gauge = 1" } { print }' "$src" > "$WORK/mgx.ofe"
 	nw=$( (cd "$WORK" && "$OFE" -n 2 mgx.ofe 2>&1) | grep -c "warning : multigrid has no effect" || true)
-	if [ "$nw" = "$2" ]; then echo "  $1 : $nw no-effect warning(s) : OK"
-	else echo "  $1 : $nw no-effect warning(s), expected $2 -> NG" >&2; status=1; fi
+	if [ "$nw" = "$2" ]; then echo "  $1 ${3:-} : $nw no-effect warning(s) : OK"
+	else echo "  $1 ${3:-} : $nw no-effect warning(s), expected $2 -> NG" >&2; status=1; fi
 done
 # MPI : 行列ベクトル積の分散 (1) と行列の分散 (2、階層を作る間だけ全体を集める) でも直列とバイト一致
 # root のコンテナでは mpirun が既定で止まるので許す ([mpi] の節と同じ)
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 sed 's/^analysis = /multigrid = 1\nmpisolve = 2\nanalysis = /' "$SRC/coax_tet.ofe" > "$WORK/mgp.ofe"
 if command -v mpirun > /dev/null 2>&1 && (cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null 2>&1); then
-	for c in coax_tet plate2d_ac plate_line_bh thermal_conv; do
+	for c in coax_tet plate2d_ac plate_line_bh thermal_conv bar_air; do
 		for k in 1 2; do
 			awk -v k=$k '/^analysis/ { print "multigrid = 1"; print "mpisolve = " k } { print }' "$SRC/$c.ofe" > "$WORK/mgp.ofe"
 			rm -f "$WORK/ofe.out" "$WORK/mgp.out"

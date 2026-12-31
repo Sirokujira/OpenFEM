@@ -81,7 +81,7 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 		p[i] = z[i];
 	}
 	if (amg) {
-		amg_apply(r, z);
+		amg_apply(n, r, z);
 		memcpy(p, z, n * sizeof(double));
 	}
 	double rz = dotprod(r, z, n);
@@ -117,7 +117,7 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 			break;
 		}
 
-		if (amg) amg_apply(r, z);
+		if (amg) amg_apply(n, r, z);
 		else {
 #ifdef _OPENMP
 #pragma omp parallel for
