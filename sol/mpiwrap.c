@@ -58,6 +58,13 @@ void mpi_finalize(void)
 }
 
 
+// 全 rank を止める (1 つの rank だけが exit すると、他が通信を待ち続ける)。直列なら何もしない
+void mpi_abort(int code)
+{
+	if (mpi_size() > 1) MPI_Abort(MPI_COMM_WORLD, code);
+}
+
+
 /*
 送信は**非ブロッキング** (MPI_Isend) で溜め、mpi_wait_sends() でまとめて待つ。
 
@@ -234,6 +241,12 @@ int mpi_size(void)
 
 void mpi_finalize(void)
 {
+}
+
+
+void mpi_abort(int code)
+{
+	(void)code;
 }
 
 

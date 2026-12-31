@@ -61,9 +61,9 @@ static void field_push(int *num, int *cap, double ***list, char (**names)[64],
 {
 	if (*num == *cap) {
 		const int c = ((*cap > 0) ? (2 * (*cap)) : 16);
-		double **l = (double **)realloc(*list, (size_t)c * sizeof(double *));
+		double **l = (double **)try_realloc(*list, (size_t)c * sizeof(double *));
 		if (l != NULL) *list = l;
-		char (*s)[64] = (char (*)[64])realloc(*names, (size_t)c * sizeof(*s));
+		char (*s)[64] = (char (*)[64])try_realloc(*names, (size_t)c * sizeof(*s));
 		if (s != NULL) *names = s;
 		if ((l == NULL) || (s == NULL)) {
 			printf("*** field output : not enough memory, %s is not written\n", name);
@@ -71,7 +71,7 @@ static void field_push(int *num, int *cap, double ***list, char (**names)[64],
 		}
 		*cap = c;
 	}
-	double *d = (double *)malloc((size_t)n * sizeof(double));
+	double *d = (double *)try_malloc((size_t)n * sizeof(double));
 	if (d == NULL) {
 		printf("*** field output : not enough memory, %s is not written\n", name);
 		return;

@@ -8912,6 +8912,39 @@ sed -e 's/^xmesh = .*/xmesh = 0 2 1e-3/' -e 's/^ymesh = .*/ymesh = 0 2 1e-3/' -e
 	"$SRC/parallel_plate.ofe" > "$WORK/g1_pp.ofe"
 g1_quiet "small parallel plate" g1_pp.ofe
 
+# ---- 大きすぎる格子 (桁あふれ・メモリ不足で異常終了していた) ----
+# 分割数の合計が int をあふれる / 節点数の積が int64_t をあふれる (2^21 点の 3 乗 = 2^63) / int の節点番号に入らない
+sed 's/^xmesh = .*/xmesh = 0 2147483647 1e-3 6 2e-3/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "cell count beyond int in one direction" g1_a.ofe "too many nodes (3.22123e+10)"
+sed 's/^\([xyz]mesh = 0\) .*/\1 2097151 1e-3/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "node count beyond 64-bit integers" g1_a.ofe "too many nodes (9.22337e+18)"
+sed 's/^\([xyz]mesh = 0\) .*/\1 1300 1e-3/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+g1_reject "node count beyond int" g1_a.ofe "too many nodes (2.20207e+09)"
+# 右辺のノルムが桁あふれする電圧 : 残差が NaN になった所で反復を止め、理由の場所を画面に出す (以前は上限まで黙って回った)
+g1_nan() {	# g1_nan <ラベル> <.ofe>
+	g1_run "$2"
+	g1_it=$(awk '/NOT converged/ { print $2; exit }' "$WORK/ofe.log")
+	if [ "$g1_rc" -eq 1 ] && [ "${g1_it:-9999}" -le 2 ] && grep -q "\*\*\* solver error : see the end of ofe.log" "$WORK/g1.out"; then
+		echo "  $1 : stopped at iteration $g1_it, the screen names the log -> OK"
+	else echo "  $1 : exit $g1_rc, iterations ${g1_it:-none} (expected at most 2) -> NG"; status=1; fi
+}
+g1_add "$WORK/g1_pp.ofe" g1_a.ofe "voltage = 1e200"
+g1_nan "residual that is not a number (CG)" g1_a.ofe
+g1_add "$SRC/bar_eddy.ofe" g1_a.ofe "voltage = 1e200"
+g1_nan "residual that is not a number (COCG)" g1_a.ofe
+# 確保の失敗 : 2700 万節点 (行列 9.7 GB) を仮想記憶 1.5 GB で走らせる。**制限なしでは走らせないこと** (本当に確保しにいく)。
+# macOS は ulimit -v を守らず、Windows には無いので Linux だけ
+if [ "$(uname -s)" = Linux ]; then
+	sed 's/^\([xyz]mesh = 0\) .*/\1 300 1e-3/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
+	rm -f "$WORK/ofe.log"
+	g1_rc=0
+	(cd "$WORK" && ulimit -v 1500000 && "$OFE" -n 1 g1_a.ofe > g1.out 2>&1) || g1_rc=$?
+	if [ "$g1_rc" -eq 1 ] && grep -q "\*\*\* out of memory : cannot allocate" "$WORK/g1.out" \
+	 && grep -q "\*\*\* out of memory : cannot allocate" "$WORK/ofe.log"; then
+		echo "  matrix larger than the memory : an error with the size (stdout and ofe.log), not a crash -> OK"
+	else echo "  matrix larger than the memory : exit $g1_rc, no \"out of memory\" error -> NG"; status=1; fi
+fi
+
 # ---- 書式 ----
 sed 's/^analysis = .*/analysis=C R/' "$WORK/g1_pp.ofe" > "$WORK/g1_a.ofe"
 g1_warn "line without spaces around =" g1_a.ofe "line ignored .* : analysis=C R"
@@ -9162,6 +9195,10 @@ g2_move() {	# g2_move <元の格子> <節点> <x> <y> <z> <出力> : 節点を 1
 	awk -v n="$2" -v x="$3" -v y="$4" -v z="$5" '/^\$Nodes/ { f = 1 } /^\$EndNodes/ { f = 0 }
 		f && (NF == 4) && ($1 == n) { print n, x, y, z; next } { print }' "$SRC/$1" > "$WORK/$6"
 }
+
+# 桁あふれする座標 (scanf は 1e308 も読む。反復解法が NaN のまま上限まで回っていた)
+g2_move box_hex.msh 83 0.05e-3 1e308 0.01333e-3 g2_big.msh
+g2_reject "coordinate that overflows" g2_big.msh "invalid coordinates of node 83 " box_hex
 
 # (a) 裏返った要素。場は 1 次元なので、動かし方が小さければ C は厳密なまま
 g2_move box_hex.msh 83 0.05e-3 0.05e-3 0.01333e-3 g2_hf.msh

@@ -65,9 +65,9 @@ static int node_alloc(long long nn)
 		return 1;
 	}
 	NNode = (int)nn;
-	Xp = (double *)malloc((size_t)nn * sizeof(double));
-	Yp = (double *)malloc((size_t)nn * sizeof(double));
-	Zp = (double *)malloc((size_t)nn * sizeof(double));
+	Xp = (double *)try_malloc((size_t)nn * sizeof(double));
+	Yp = (double *)try_malloc((size_t)nn * sizeof(double));
+	Zp = (double *)try_malloc((size_t)nn * sizeof(double));
 	if ((Xp == NULL) || (Yp == NULL) || (Zp == NULL)) {
 		printf("*** mesh : not enough memory for %lld nodes\n", nn);
 		return 1;
@@ -90,7 +90,7 @@ static int nodes_idmap(const int32_t *id, int nn, int32_t **idmap, int32_t *maxi
 		}
 		if (id[i] > mx) mx = id[i];
 	}
-	int32_t *map = (int32_t *)malloc(((size_t)mx + 1) * sizeof(int32_t));
+	int32_t *map = (int32_t *)try_malloc(((size_t)mx + 1) * sizeof(int32_t));
 	if (map == NULL) {
 		printf("*** mesh : not enough memory for the node numbers (up to %d)\n", (int)mx);
 		return 1;
@@ -958,7 +958,7 @@ static int elem_dup_check(void)
 		const int *tag = (tri ? TriTag : tg[k]);
 		if (n < 2) continue;
 
-		elemkey_t *key = (elemkey_t *)malloc((size_t)n * sizeof(elemkey_t));
+		elemkey_t *key = (elemkey_t *)try_malloc((size_t)n * sizeof(elemkey_t));
 		if (key == NULL) {
 			printf("%s\n", "*** mesh : not enough memory for the elements");
 			return 1;
@@ -1000,6 +1000,14 @@ static int elem_dup_check(void)
 // 6 次以上で表が 0 のままになり、正しい四面体を「裏返り」として弾いた (実測)
 static int elem_finish(void)
 {
+	// 有限でない座標と、体積 (3 乗) や剛性が桁あふれする大きさの座標を弾く (scanf は inf / nan / 1e308 も読む)
+	for (int i = 0; i < NNode; i++) {
+		if (!((fabs(Xp[i]) <= 1e30) && (fabs(Yp[i]) <= 1e30) && (fabs(Zp[i]) <= 1e30))) {
+			printf("*** mesh : invalid coordinates of node %d (%g, %g, %g)\n", i + 1, Xp[i], Yp[i], Zp[i]);
+			return 1;
+		}
+	}
+
 	if (elem_finish_kinds()) return 1;
 	if (elem_dup_check()) return 1;
 	if (ho_tables_init(TetOrder)) return 1;
@@ -1192,7 +1200,7 @@ static int ent_add(int dim, long tag, int phys)
 {
 	if (NEnt == EntCap) {
 		const int cap = ((EntCap > 0) ? (2 * EntCap) : 256);
-		entity_t *p = (entity_t *)realloc(Ent, (size_t)cap * sizeof(entity_t));
+		entity_t *p = (entity_t *)try_realloc(Ent, (size_t)cap * sizeof(entity_t));
 		if (p == NULL) {
 			printf("%s\n", "*** mesh : not enough memory for $Entities");
 			return 1;
@@ -4513,7 +4521,7 @@ static int ho_raise(void)
 	for (int s = 0; s < 3; s++) want += (size_t)nall[s] * (size_t)ho_target_nen(KINDS[s], P) * 2;
 	HoCap = 64;
 	while (HoCap < want) HoCap *= 2;
-	HoTab = (hokey_t *)malloc(HoCap * sizeof(hokey_t));
+	HoTab = (hokey_t *)try_malloc(HoCap * sizeof(hokey_t));
 	if (HoTab == NULL) { printf("%s\n", "*** mesh : out of memory raising the element orders"); return 1; }
 	for (size_t h = 0; h < HoCap; h++) HoTab[h].id = -1;
 	HoNodeCap = NNode;
@@ -5457,8 +5465,8 @@ static int elem_sign_check(void)
 			else { tri_quad(lam, wq); nt = NQTRI; }
 		}
 		const int nq = nt * ng;
-		double (*dn)[3] = (double (*)[3])malloc((size_t)nq * nen * sizeof(*dn));
-		double (*tmp)[3] = (double (*)[3])malloc((size_t)HEXP_NMAX * sizeof(*tmp));
+		double (*dn)[3] = (double (*)[3])try_malloc((size_t)nq * nen * sizeof(*dn));
+		double (*tmp)[3] = (double (*)[3])try_malloc((size_t)HEXP_NMAX * sizeof(*tmp));
 		if ((dn == NULL) || (tmp == NULL)) {
 			printf("%s\n", "*** mesh : not enough memory for the element check");
 			free(dn);

@@ -26,6 +26,18 @@ extern "C" {
 #include <omp.h>
 #endif
 
+// メモリの確保は memutil.c を通す。足りなければエラーで止まるので、呼び出し側は NULL を確かめなくてよい。
+// 失敗しても続けられる箇所・自分で片付ける箇所だけが try_* を使う
+void *mem_malloc(size_t);
+void *mem_calloc(size_t, size_t);
+void *mem_realloc(void *, size_t);
+void *try_malloc(size_t);
+void *try_calloc(size_t, size_t);
+void *try_realloc(void *, size_t);
+#define malloc(n)     mem_malloc(n)
+#define calloc(n, s)  mem_calloc(n, s)
+#define realloc(p, n) mem_realloc(p, n)
+
 #define PROGRAM "OpenFEM"
 #define VERSION_MAJOR (1)
 #define VERSION_MINOR (0)

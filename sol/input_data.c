@@ -92,15 +92,22 @@ static int shape_ok(const char *key, int num, int shape)
 }
 
 
-// 領域境界と分割数から節点座標を作る
-static double *mesh_expand(int nreg, const double *pos, const int *ndiv, int *ncell)
+// 1 方向の分割数の合計 (分割数は 1 個ずつなら int に収まるが、合計は桁あふれし得る)
+static int64_t mesh_count(int nreg, const int *ndiv)
 {
-	int n = 0;
+	int64_t n = 0;
 	for (int i = 0; i < nreg; i++) {
 		n += ndiv[i];
 	}
-	if (n <= 0) return NULL;
 
+	return n;
+}
+
+
+// 領域境界と分割数から節点座標を作る
+static double *mesh_expand(int nreg, const double *pos, const int *ndiv, int *ncell)
+{
+	const int n = (int)mesh_count(nreg, ndiv);
 	double *p = (double *)malloc((n + 1) * sizeof(double));
 	int m = 0;
 	p[0] = pos[0];
@@ -2310,15 +2317,21 @@ int input_data(FILE *fp)
 		printf("%s\n", "*** no mesh data");
 		return 1;
 	}
+	{
+		// 節点数は int に収まること。3 方向の積は int64_t もあふれ得るので double で見る。
+		// どの方向も 2 点以上あるので、通れば 1 方向の点数も int に収まる
+		const double nn = (double)(mesh_count(nxr, dxr) + 1) * (double)(mesh_count(nyr, dyr) + 1)
+			* (double)(mesh_count(nzr, dzr) + 1);
+		if (nn >= INT_MAX) {
+			printf("*** too many nodes (%.6g); reduce the mesh division\n", nn);
+			return 1;
+		}
+	}
 	Xn = mesh_expand(nxr, xr, dxr, &Nx);
 	Yn = mesh_expand(nyr, yr, dyr, &Ny);
 	Zn = mesh_expand(nzr, zr, dzr, &Nz);
 	free(xr); free(yr); free(zr);
 	free(dxr); free(dyr); free(dzr);
-	if ((Xn == NULL) || (Yn == NULL) || (Zn == NULL)) {
-		printf("%s\n", "*** invalid mesh data");
-		return 1;
-	}
 
 	// 整合性の確認
 

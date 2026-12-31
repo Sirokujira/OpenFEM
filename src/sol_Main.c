@@ -73,6 +73,8 @@ int main(int argc, char *argv[])
 		error_check(1, prompt);
 	}
 
+	mem_set_log(fp_log);
+
 	if (mrank == 0) {
 		sprintf(str, "<<< %s (CPU+OpenMP) Ver.%d.%d.%d >>>",
 			PROGRAM, VERSION_MAJOR, VERSION_MINOR, VERSION_BUILD);
@@ -104,6 +106,7 @@ int main(int argc, char *argv[])
 	ierr = solve(fp_log);
 	if (ierr) {
 		fprintf(fp_log, "*** solver error\n");
+		if (mrank == 0) printf("*** solver error : see the end of %s for the reason\n", FN_log);
 		fclose(fp_log);
 		error_check(ierr, prompt);
 	}

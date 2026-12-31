@@ -93,7 +93,11 @@ static int readout(const char *fname, result_t *res)
 			res->rf = (double *)malloc(nn * sizeof(double));
 			res->lf = (double *)malloc(nn * sizeof(double));
 			res->pfe = (double *)malloc(nn * sizeof(double));
-			if ((fread(res->c, sizeof(double), nn, fp) != nn) ||
+			if (!res->c || !res->l || !res->g || !res->r || !res->m || !res->s || !res->rf || !res->lf || !res->pfe) {
+				printf("*** out of memory reading %s\n", fname);
+				ierr = 1;
+			}
+			else if ((fread(res->c, sizeof(double), nn, fp) != nn) ||
 			    (fread(res->l, sizeof(double), nn, fp) != nn) ||
 			    (fread(res->g, sizeof(double), nn, fp) != nn) ||
 			    (fread(res->r, sizeof(double), nn, fp) != nn) ||

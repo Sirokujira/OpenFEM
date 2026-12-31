@@ -256,6 +256,7 @@ int mpi_init(int *, char ***);
 int mpi_rank(void);
 int mpi_size(void);
 void mpi_finalize(void);
+void mpi_abort(int);
 void mpi_send_dbl(const double *, int, int, int);
 void mpi_wait_sends(void);
 void mpi_recv_dbl(double *, int, int, int);
@@ -282,6 +283,7 @@ void writeout(FILE *);
 
 // utils.c
 double cputime(void);
+void mem_set_log(FILE *);
 void monitor1(FILE *, const char *);
 void monitor2(FILE *, int);
 void comline(int, char *[], int *, int *, char *);
