@@ -26,6 +26,12 @@ done
 for b in microstrip coax_p3 plate2d_ac strip_ja_loop lamination_step bar_air bar_hexprism thermal_ac; do
 	sed 's/^analysis = /multigrid = 1\nanalysis = /' "$SRC/$b.ofe" > "direct/mg_$b.ofe"
 done
+# 高次の辺要素のマルチグリッド (写像とブロック。四面体 2 次 / 3 次・六面体・混在、過渡解析)
+for m in bar_tet2c bar_ho3 bar_hex3 bar_mix_tri3; do
+	sed "s/^mesh = .*/mesh = $m.msh/; s/^analysis = /multigrid = 1\\nanalysis = /" "$SRC/bar_eddy.ofe" > "direct/mg_$m.ofe"
+done
+awk '/^frequency/ { next } /^mesh/ { print "mesh = bar_hex3.msh"; next } /^analysis/ { print "multigrid = 1"; print "transient = 1e-5 3" } { print }' \
+	"$SRC/bar_eddy.ofe" > direct/mg_bar_hex3_tr.ofe
 n=0; bad=0; slow=0
 for f in "$SRC"/*.ofe direct/*.ofe; do
 	b=$(basename "$f")

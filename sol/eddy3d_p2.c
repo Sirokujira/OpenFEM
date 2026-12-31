@@ -363,6 +363,7 @@ static struct {
 	const double *nuq;		// NULL でなければ B-H 曲線の材料の積分点ごとの ν (要素 e の点 q は nuq[e * nq + q])
 	int nax;				// 1 点あたりの ν の数 (1 = 等方性、3 = 軸ごと : nuq[(e * nq + q) * 3 + d])
 	int nq;
+	int hx;				// 前処理の写像を amg.c に登録した
 } P2;
 
 
@@ -520,10 +521,60 @@ static void p2_close(void)
 }
 
 
+/*
+マルチグリッドの前処理 (amg.c) の写像。頂点の 1 次のベクトル場 λ_v e_d は 2 次の空間に厳密に入る : 辺 a -> b の接線成分は
+h_d ((1 − s) z_a + s z_b) (h は辺のベクトル) なので、Whitney の係数が h_d (z_a + z_b) / 2、∇(λaλb) (接線成分 1 − 2s) の係数が
+h_d (z_a − z_b) / 2、面の係数は 0。φ は節点の値の基底に直す : 泡の係数 = 4 ψ_中点 − 2 (ψ_a + ψ_b)
+*/
+static void p2_hx(double omega)
+{
+	if (!Multigrid || Direct || GaugeTree || P2.hx) return;
+	const int ne = P2.ne, na = P2.oV, nn = P2.nn, nb = P2.n - na;
+	hxmap_t m;
+	m.na = na;
+	m.rp = (int64_t *)malloc(((size_t)na + 1) * sizeof(int64_t));
+	m.ci = (int32_t *)malloc(((size_t)ne + 1) * 4 * sizeof(int32_t));
+	m.h = (double *)malloc(((size_t)ne + 1) * 12 * sizeof(double));
+	m.qrp = (int64_t *)malloc(((size_t)nb + 1) * sizeof(int64_t));
+	m.qci = (int32_t *)malloc(((size_t)nn + (3 * (size_t)ne) + 1) * sizeof(int32_t));
+	m.qv = (double *)malloc(((size_t)nn + (3 * (size_t)ne) + 1) * sizeof(double));
+	for (int i = 0; i <= na; i++) m.rp[i] = 2 * (int64_t)((i < (2 * ne)) ? i : (2 * ne));
+	for (int k = 0; k < (2 * ne); k++) {
+		const int e = ((k < ne) ? k : (k - ne)), a = EdgeFrom[e], b = EdgeTo[e];
+		const double l[3] = {Xp[b] - Xp[a], Yp[b] - Yp[a], Zp[b] - Zp[a]};
+		m.ci[(2 * (int64_t)k) + 0] = a;
+		m.ci[(2 * (int64_t)k) + 1] = b;
+		for (int d = 0; d < 3; d++) {
+			m.h[(6 * (int64_t)k) + d] = 0.5 * l[d];
+			m.h[(6 * (int64_t)k) + 3 + d] = ((k < ne) ? 0.5 : -0.5) * l[d];
+		}
+	}
+	int64_t q = 0;
+	for (int i = 0; i < nn; i++) {
+		m.qrp[i] = q;
+		m.qci[q] = i;
+		m.qv[q++] = 1;
+	}
+	for (int e = 0; e < ne; e++) {
+		m.qrp[nn + e] = q;
+		m.qci[q] = EdgeFrom[e];
+		m.qv[q++] = -2;
+		m.qci[q] = EdgeTo[e];
+		m.qv[q++] = -2;
+		m.qci[q] = nn + e;
+		m.qv[q++] = 4;
+	}
+	m.qrp[nb] = q;
+	hx_register_high(omega, P2.n, &m);
+	P2.hx = 1;
+}
+
+
 // 組み立て : [S + jωT, TG; GᵀT, GᵀTG/(jω)] (節点の式を jω で割った複素対称形、1 次と同じ)。
 // sigelem が NULL でなければ要素の σ (熱連成の σ(T))
 static int p2_assemble(FILE *fp_log, const double *sigelem)
 {
+	p2_hx(P2.omega);
 	const int ne = P2.ne, nf = P2.nf, nn = P2.nn, nt = NTet;
 	const double omega = P2.omega;
 	crs_zero(&P2.Kr);
@@ -881,6 +932,7 @@ static int p2_nonlin(int m)
 // skipnl = 1 : 非線形 (J-A / B-H) の材料の要素の S を入れない (固定点反復が積分点の H から足す)
 static int p2_assemble_tr(FILE *fp_log, double dt, int skipnl)
 {
+	p2_hx(1);
 	const int ne = P2.ne, nf = P2.nf, nn = P2.nn, nt = NTet;
 	crs_zero(&P2.Kr);
 	crs_zero(&P2.Ki);

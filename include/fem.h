@@ -207,6 +207,17 @@ typedef struct {
 	double  *val;				// [nnz]
 } crs_t;
 
+// 高次の辺要素のマルチグリッドの写像 (amg.c に渡す)
+typedef struct {
+	int na;						// A の自由度の数 (未知数の先頭)
+	int64_t *rp;				// [na + 1]
+	int32_t *ci;				// 頂点の節点番号
+	double *h;					// 頂点の 1 次の関数 x 単位ベクトル e_d (d = 0..2) を基底で表したときの係数。3 個ずつ
+	int64_t *qrp;				// 節点の値の基底 -> φ の基底 (φ の基底が節点の値そのものなら NULL)
+	int32_t *qci;
+	double *qv;
+} hxmap_t;
+
 // 一般の疎行列の LDL^T (sparse_ldl.c)
 typedef struct {
 	int      n, nf;		// 未知数の数、固定していない未知数の数

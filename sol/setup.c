@@ -485,15 +485,11 @@ static int setup_unstruct(void)
 	}
 
 	region_tag_warn(elem3d_count(), elem3d_tag);
-	// 辺要素の前処理は 1 次の要素だけ、A はゲージを固定しない系だけ (amg.c)。熱連成なら熱の系では効くので知らせない
-	if (Multigrid && !ThermalOn && ((Analysis == ANALYSIS_A) || (Analysis == ANALYSIS_E))) {
-		const int a = (Analysis == ANALYSIS_A);
-		const char *why = ((TetOrder >= 2) ? "on a mesh of order 2 or higher"
-			: (a && GaugeTree) ? "+ gauge = 1"
-			: (a && pr_p1_nonlinear()) ? "+ transient with B-H / J-A on a mesh of hexahedra and prisms only" : NULL);
-		if (why != NULL) input_warn("multigrid has no effect with analysis %s %s", (a ? "A" : "E"), why);
+	// 辺要素の前処理は、A はゲージを固定しない系だけ、E は 1 次の要素だけ (amg.c)。熱連成なら熱の系では効くので知らせない
+	if (Multigrid && !ThermalOn) {
+		if ((Analysis == ANALYSIS_A) && GaugeTree) input_warn("multigrid has no effect with analysis A + gauge = 1");
+		if ((Analysis == ANALYSIS_E) && (TetOrder >= 2)) input_warn("multigrid has no effect with analysis E on a mesh of order 2 or higher");
 	}
-
 
 	// 物理タグ -> 電極 (三角形の節点を Dirichlet にする)
 	// 2 次格子では辺上の中間節点も固定する。1 次では Tri2 に頂点が入っているので

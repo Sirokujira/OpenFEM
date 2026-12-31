@@ -14,7 +14,7 @@ amg.c
 4. 前処理 1 回 = V サイクル 1 回。平滑化は Chebyshev 多項式 (前後で同じものを使うので前処理は対称正定値)
 
 節点の未知数の実対称正定値の系 (C / L / R / M、熱伝導) と、断面 2 次元の渦電流 K + jω M (実の K + ω M の
-前処理を実部と虚部に掛ける) に使う。辺要素の系は勾配の零空間が集約で表せないので、1 次の要素の A-φ の系だけ、
+前処理を実部と虚部に掛ける) に使う。辺要素の系は勾配の零空間が集約で表せないので、A-φ の系だけを、
 節点の補助の系に写して使う (下の Hiptmair・Xu の前処理)。
 
 **束ね方は直列の走査で決め、行列の積は 1 行を 1 つのスレッドが計算するので、前処理はスレッド数に依らない。**
@@ -31,6 +31,10 @@ amg.c
 #define AMG_DEG 3			// Chebyshev の次数
 #define AMG_RATIO 15.0		// 平滑化で消す固有値の範囲 [λmax / AMG_RATIO, λmax]
 #define AMG_NPAR 2000		// これより小さい段は並列にしない
+#define AMG_BDEG 4			// 高次の辺要素のブロックの平滑化 : Chebyshev の次数、固有値の範囲、べき乗法の回数
+#define AMG_BRATIO 20.0
+#define AMG_BPOWER 20
+#define AMG_BREG 1e-2		// ブロックの対角に足す割合
 
 // 行列 (行数 n、列数は使う側が知っている)
 typedef struct {
@@ -342,6 +346,11 @@ static int level_setup(amg_level_t *L, int nv)
 			if (L->A.ci[p] == i) d = L->A.v[p];
 			s += fabs(L->A.v[p]);
 		}
+		// 行が丸ごと 0 (高次の辺要素で、導電率 0 の領域の勾配の自由度) : 残差も 0 なので触らない
+		if ((d == 0) && (s == 0)) {
+			L->dinv[i] = 0;
+			continue;
+		}
 		if (!(d > 0) || !isfinite(s)) return 1;
 		L->dinv[i] = 1 / d;
 		if ((s / d) > L->lam) L->lam = s / d;
@@ -605,7 +614,7 @@ static void vcycle(hier_t *G, int l)
 }
 
 
-// ---- 辺要素の A-φ の系 (1 次、eddy3d.c) : Hiptmair・Xu の補助空間の前処理 ----
+// ---- 辺要素の A-φ の系 (eddy3d.c / eddy3d_p2.c / eddy3d_pr.c) : Hiptmair・Xu の補助空間の前処理 ----
 //
 // 辺の系は ∇×A のエネルギーに勾配の零空間があるので、集約では粗くできない。A = (滑らかなベクトル場の補間) + ∇p + (短い波長)
 // と分け、滑らかな部分を節点の系で消す :
@@ -623,6 +632,16 @@ static void vcycle(hier_t *G, int l)
 //
 // 周波数領域の系は φ = jωψ と置くと K + jωM (どちらも半正定値) になるので、断面 2 次元と同じく実の K + ωM の前処理を使う。
 // 過渡解析の系 (χ = Δtφ) は初めから実の半正定値
+//
+// **高次の要素も同じ形** で、違うのは次の 2 つだけ (格子の頂点の 1 次のベクトル場だけを補助に使う) :
+//	Π_d : 頂点の関数 λ_v e_d を高次の基底で表した係数。1 次の場は高次の空間に入るので写像は厳密 (呼び出し側が表で渡す)
+//	平滑化 : 同じ辺・面・要素の内部の自由度をまとめたブロックで割る。対角で割るだけだと次数とともに回数が増える
+//	    (3 次の四面体で 69 回が 185 回、実測)。ブロックは「行列で列の組が同じ行」として見つける。A と ψ は分ける
+//	    (合わせると (∇p, −p) の零空間でブロックが特異になる)。**対角を 1% 重くしてから逆行列にすること** : 勾配の方向は ωT しか無いので、
+//	    低い周波数 (1 Hz や刻みの長い過渡解析) と空気の中ではブロックがほぼ特異で、丸めが増幅されて収束しない (実測)。勾配の成分は
+//	    Ψ が受け持つので、抑えても回数は変わらない
+// Ψ は φ の高次の空間の全体で解く。2 次の階層的な基底 (頂点 + 泡) は定数が (1, 0) なので集約に向かず、節点の値の
+// 基底に直してから渡す (頂点だけで解くと 85 回が 121 回、実測)
 
 static struct {
 	int on;
@@ -633,24 +652,83 @@ static struct {
 	int32_t *id;				// 自由な未知数の番号 -> もとの番号
 	int nef;					// そのうち辺の数 (先頭に並ぶ)
 	amg_level_t F;				// もとの系 (自由な未知数、ψ の変数)
-	int32_t *ea, *eb;			// 辺の両端の補助の節点 (-1 は固定)
-	double *h;					// [nef][3] 辺のベクトルの半分
-	csr_t R;					// 補助の節点に集まる辺 (値は使わない)
+	csr_t P, R;					// 補助の節点のベクトル場 -> 辺の自由度の補間と、その転置 (値は 3 成分ずつ)
+	csr_t Q, Qt;				// 節点の値の基底 -> ψ の基底とその転置 (同じなら空)
+	double *t;					// Q の作業配列
+	// 高次の要素の平滑化のブロック
+	int nblk;					// 0 なら対角で割る
+	int *bptr, *bmem;			// ブロック b の未知数は bmem[bptr[b] .. bptr[b + 1])
+	int64_t *boff;
+	double *binv;				// 対角ブロックの逆行列
+	double blam;				// ブロックで割った行列の最大固有値
 } X;
 
-static double HxOmega = -1;		// 解いている A-φ の系の ω (負なら無し)。組み立てのときに登録する
+// 解いている A-φ の系。組み立てのときに登録する
+static double HxOmega = -1;		// ω (負なら無し)
+static int64_t HxN = -1;		// 系の未知数の数
+static int HxHigh;				// 高次の要素 (写像は呼び出し側が渡したもの)
+static hxmap_t HxMap;
 
+static void hx_map_free(void)
+{
+	free(HxMap.rp); free(HxMap.ci); free(HxMap.h);
+	free(HxMap.qrp); free(HxMap.qci); free(HxMap.qv);
+	memset(&HxMap, 0, sizeof(HxMap));
+	HxHigh = 0;
+	HxN = -1;
+}
+
+// 1 次の要素 : 写像は辺の両端の節点から作る (hx_build)。負なら登録を消す
 void hx_register(double omega)
 {
+	hx_map_free();
 	HxOmega = omega;
+	if (omega >= 0) HxN = (int64_t)NEdge + NNode;
+}
+
+// 高次の要素 : 未知数 n 個 (先頭の map->na 個が A)。map の配列はここが引き取る (map は空になる)
+void hx_register_high(double omega, int64_t n, hxmap_t *map)
+{
+	hx_map_free();
+	HxOmega = omega;
+	HxN = n;
+	HxHigh = 1;
+	HxMap = *map;
+	memset(map, 0, sizeof(hxmap_t));
+}
+
+
+// 1 次の要素の写像 : 辺の線積分 = 辺のベクトル・両端の平均
+static void hx_map_edges(void)
+{
+	const int ne = NEdge;
+	HxMap.na = ne;
+	HxMap.rp = (int64_t *)malloc(((size_t)ne + 1) * sizeof(int64_t));
+	HxMap.ci = (int32_t *)malloc(((size_t)ne + 1) * 2 * sizeof(int32_t));
+	HxMap.h = (double *)malloc(((size_t)ne + 1) * 6 * sizeof(double));
+	HxMap.rp[0] = 0;
+	for (int e = 0; e < ne; e++) {
+		const int a = EdgeFrom[e], b = EdgeTo[e];
+		double *h = &HxMap.h[6 * (int64_t)e];
+		HxMap.ci[(2 * (int64_t)e) + 0] = a;
+		HxMap.ci[(2 * (int64_t)e) + 1] = b;
+		h[0] = h[3] = 0.5 * (Xp[b] - Xp[a]);
+		h[1] = h[4] = 0.5 * (Yp[b] - Yp[a]);
+		h[2] = h[5] = 0.5 * (Zp[b] - Zp[a]);
+		HxMap.rp[e + 1] = 2 * ((int64_t)e + 1);
+	}
 }
 
 
 static void hx_close(void)
 {
 	level_free(&X.F);
+	csr_free(&X.P);
 	csr_free(&X.R);
-	free(X.id); free(X.ea); free(X.eb); free(X.h);
+	csr_free(&X.Q);
+	csr_free(&X.Qt);
+	free(X.id); free(X.t);
+	free(X.bptr); free(X.bmem); free(X.boff); free(X.binv);
 	memset(&X, 0, sizeof(X));
 	hier_close(H_VEC);
 	hier_close(H_PSI);
@@ -690,39 +768,42 @@ static void hx_vector_space(const csr_t *E, const unsigned char *fix)
 {
 	const int nef = X.nef;
 	int32_t *nv = (int32_t *)calloc((size_t)NNode + 1, sizeof(int32_t));
-	for (int k = 0; k < nef; k++) nv[EdgeFrom[X.id[k]]] = nv[EdgeTo[X.id[k]]] = 1;
-	for (int e = 0; e < NEdge; e++) if (fix[e]) nv[EdgeFrom[e]] = nv[EdgeTo[e]] = 0;	// awall の上では 0
+	for (int k = 0; k < nef; k++) {
+		for (int64_t p = HxMap.rp[X.id[k]]; p < HxMap.rp[X.id[k] + 1]; p++) nv[HxMap.ci[p]] = 1;
+	}
+	for (int e = 0; e < HxMap.na; e++) {
+		if (!fix[e]) continue;			// awall の上では 0
+		for (int64_t p = HxMap.rp[e]; p < HxMap.rp[e + 1]; p++) nv[HxMap.ci[p]] = 0;
+	}
 	int m = 0;
 	for (int a = 0; a < NNode; a++) nv[a] = (nv[a] ? m++ : -1);
-	X.ea = (int32_t *)malloc(((size_t)nef + 1) * sizeof(int32_t));
-	X.eb = (int32_t *)malloc(((size_t)nef + 1) * sizeof(int32_t));
-	X.h = (double *)malloc(((size_t)nef + 1) * 3 * sizeof(double));
-	csr_t P;
-	P.n = nef;
-	P.rp = (int64_t *)calloc((size_t)nef + 1, sizeof(int64_t));
-	P.ci = (int32_t *)malloc(((size_t)nef + 1) * 2 * sizeof(int32_t));
-	P.v = (double *)malloc(((size_t)nef + 1) * 2 * sizeof(double));
+	const size_t nz = (size_t)HxMap.rp[HxMap.na] + 1;
+	csr_t *P = &X.P;
+	P->n = nef;
+	P->rp = (int64_t *)calloc((size_t)nef + 1, sizeof(int64_t));
+	P->ci = (int32_t *)malloc(nz * sizeof(int32_t));
+	P->v = (double *)malloc(nz * 3 * sizeof(double));
 	int64_t q = 0;
 	for (int k = 0; k < nef; k++) {
-		const int a = EdgeFrom[X.id[k]], b = EdgeTo[X.id[k]];
-		X.ea[k] = nv[a];
-		X.eb[k] = nv[b];
-		X.h[(3 * (int64_t)k) + 0] = 0.5 * (Xp[b] - Xp[a]);
-		X.h[(3 * (int64_t)k) + 1] = 0.5 * (Yp[b] - Yp[a]);
-		X.h[(3 * (int64_t)k) + 2] = 0.5 * (Zp[b] - Zp[a]);
-		if (nv[a] >= 0) P.ci[q++] = nv[a];
-		if (nv[b] >= 0) P.ci[q++] = nv[b];
-		P.rp[k + 1] = q;
+		for (int64_t p = HxMap.rp[X.id[k]]; p < HxMap.rp[X.id[k] + 1]; p++) {
+			const int a = nv[HxMap.ci[p]];
+			if (a < 0) continue;
+			P->ci[q] = a;
+			for (int d = 0; d < 3; d++) P->v[(3 * q) + d] = HxMap.h[(3 * p) + d];
+			q++;
+		}
+		P->rp[k + 1] = q;
 	}
 	free(nv);
 	csr_t *V = &H_VEC->L[0].A;
+	csr_t D = *P;						// 1 成分ずつ
+	D.v = (double *)malloc(nz * sizeof(double));
+	double *rv = (double *)malloc(nz * 3 * sizeof(double));
 	for (int d = 0; d < 3; d++) {
 		csr_t T1, T2, R;
-		for (int k = 0; k < nef; k++) {
-			for (int64_t p = P.rp[k]; p < P.rp[k + 1]; p++) P.v[p] = X.h[(3 * (int64_t)k) + d];
-		}
-		csr_transpose(&P, m, &R);
-		csr_product(E, &P, m, &T1);
+		for (int64_t p = 0; p < q; p++) D.v[p] = P->v[(3 * p) + d];
+		csr_transpose(&D, m, &R);
+		csr_product(E, &D, m, &T1);
 		csr_product(&R, &T1, m, &T2);
 		csr_free(&T1);
 		if (d == 0) *V = T2;
@@ -731,16 +812,277 @@ static void hx_vector_space(const csr_t *E, const unsigned char *fix)
 			for (int64_t p = 0; p < V->rp[m]; p++) V->v[p] += T2.v[p];
 			csr_free(&T2);
 		}
-		if (d == 2) X.R = R;
+		for (int64_t p = 0; p < q; p++) rv[(3 * p) + d] = R.v[p];
+		if (d == 2) {
+			free(R.v);
+			R.v = rv;
+			X.R = R;
+		}
 		else csr_free(&R);
 	}
-	csr_free(&P);
+	free(D.v);
+}
+
+
+// ψ の補助の系 : φφ のブロック B。基底が節点の値でなければ Qᵀ B Q (Q の行は ψ の自由度、列は節点の値の番号)
+static void hx_scalar_space(csr_t *B, const int32_t *no)
+{
+	csr_t *A = &H_PSI->L[0].A;
+	if (HxMap.qrp == NULL) {
+		*A = *B;
+		memset(B, 0, sizeof(csr_t));
+		return;
+	}
+	const int m = B->n, na = HxMap.na;
+	const size_t nz = (size_t)HxMap.qrp[HxN - na] + 1;
+	csr_t *Q = &X.Q, T;
+	Q->n = m;
+	Q->rp = (int64_t *)calloc((size_t)m + 1, sizeof(int64_t));
+	Q->ci = (int32_t *)malloc(nz * sizeof(int32_t));
+	Q->v = (double *)malloc(nz * sizeof(double));
+	int64_t q = 0;
+	for (int k = 0; k < m; k++) {
+		const int i = X.id[X.nef + k] - na;
+		for (int64_t p = HxMap.qrp[i]; p < HxMap.qrp[i + 1]; p++) {
+			const int j = no[na + HxMap.qci[p]];
+			if (j < 0) continue;			// 固定した節点の値は 0
+			Q->ci[q] = j - X.nef;
+			Q->v[q++] = HxMap.qv[p];
+		}
+		Q->rp[k + 1] = q;
+	}
+	csr_transpose(Q, m, &X.Qt);
+	csr_product(B, Q, m, &T);
+	csr_product(&X.Qt, &T, m, A);
+	csr_free(&T);
+	X.t = (double *)malloc(((size_t)m + 1) * (size_t)X.nv * sizeof(double));
+}
+
+
+typedef struct {
+	uint64_t h;					// 列の組の指紋 (A と ψ を混ぜない)
+	int i;
+} hxrow_t;
+
+static int cmp_hxrow(const void *a, const void *b)
+{
+	const hxrow_t *x = (const hxrow_t *)a, *y = (const hxrow_t *)b;
+	if (x->h != y->h) return ((x->h < y->h) ? -1 : 1);
+	return ((x->i < y->i) ? -1 : (x->i > y->i));
+}
+
+// d = c1 d + c2 D⁻¹ r、x += d (D は対角ブロック)
+static void block_step(int nv, const double *r, double c1, double c2, double *d, double *x)
+{
+	const int nb = X.nblk;
+	int b;
+#ifdef _OPENMP
+#pragma omp parallel for if (X.F.A.n > AMG_NPAR)
+#endif
+	for (b = 0; b < nb; b++) {
+		const int m = X.bptr[b + 1] - X.bptr[b];
+		const int *g = &X.bmem[X.bptr[b]];
+		const double *a = &X.binv[X.boff[b]];
+		for (int i = 0; i < m; i++) {
+			double s[AMG_NVMAX] = {0, 0, 0, 0, 0, 0};
+			for (int j = 0; j < m; j++) {
+				const double *rj = &r[(int64_t)g[j] * nv];
+				for (int c = 0; c < nv; c++) s[c] += a[((int64_t)i * m) + j] * rj[c];
+			}
+			const int64_t k = (int64_t)g[i] * nv;
+			for (int c = 0; c < nv; c++) {
+				d[k + c] = (c1 * d[k + c]) + (c2 * s[c]);
+				x[k + c] += d[k + c];
+			}
+		}
+	}
+}
+
+// 平滑化のブロック : もとの行列 K で列の組が同じ行を集め、対角ブロックの逆行列を作る
+static void hx_blocks(const crs_t *K)
+{
+	const csr_t *A = &X.F.A;
+	const int n = A->n;
+	int i, b;
+	hxrow_t *w = (hxrow_t *)malloc(((size_t)n + 1) * sizeof(hxrow_t));
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+	for (i = 0; i < n; i++) {
+		uint64_t h = ((i < X.nef) ? 1469598103934665603ULL : 7809847782465536322ULL);
+		for (int64_t p = K->rowptr[X.id[i]]; p < K->rowptr[X.id[i] + 1]; p++) {
+			h = (h ^ (uint64_t)K->col[p]) * 1099511628211ULL;
+			h ^= (h >> 29);
+		}
+		w[i].h = h;
+		w[i].i = i;
+	}
+	qsort(w, (size_t)n, sizeof(hxrow_t), cmp_hxrow);
+	X.bptr = (int *)malloc(((size_t)n + 1) * sizeof(int));
+	X.bmem = (int *)malloc(((size_t)n + 1) * sizeof(int));
+	X.boff = (int64_t *)malloc(((size_t)n + 1) * sizeof(int64_t));
+	int nb = 0;
+	for (int k = 0; k < n; k++) {
+		if ((k == 0) || (w[k].h != w[k - 1].h)) X.bptr[nb++] = k;
+		X.bmem[k] = w[k].i;
+	}
+	free(w);
+	X.bptr[nb] = n;
+	X.nblk = nb;
+	int64_t t = 0;
+	for (int k = 0; k < nb; k++) {
+		const int64_t m = X.bptr[k + 1] - X.bptr[k];
+		X.boff[k] = t;
+		t += m * m;
+	}
+	X.binv = (double *)malloc(((size_t)t + 1) * sizeof(double));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+	for (b = 0; b < nb; b++) {
+		const int m = X.bptr[b + 1] - X.bptr[b];
+		const int *g = &X.bmem[X.bptr[b]];
+		csr_t B;
+		B.n = m;
+		B.rp = (int64_t *)malloc(((size_t)m + 1) * sizeof(int64_t));
+		B.ci = (int32_t *)malloc((size_t)m * m * sizeof(int32_t));
+		B.v = (double *)malloc((size_t)m * m * sizeof(double));
+		int64_t q = 0;
+		B.rp[0] = 0;
+		for (int k = 0; k < m; k++) {
+			// 列もブロックの未知数も昇順
+			int j = 0;
+			for (int64_t p = A->rp[g[k]]; p < A->rp[g[k] + 1]; p++) {
+				while ((j < m) && (g[j] < A->ci[p])) j++;
+				if (j == m) break;
+				if (g[j] != A->ci[p]) continue;
+				B.ci[q] = j;
+				B.v[q++] = A->v[p] * ((j == k) ? (1 + AMG_BREG) : 1);
+			}
+			B.rp[k + 1] = q;
+		}
+		double *f = dense_factor(&B);
+		double *u = (double *)calloc((size_t)m * 2, sizeof(double));
+		for (int k = 0; k < m; k++) {
+			u[k] = 1;
+			dense_solve(m, f, 1, u, &u[m]);
+			u[k] = 0;
+			for (int j = 0; j < m; j++) X.binv[X.boff[b] + ((int64_t)j * m) + k] = u[m + j];
+		}
+		free(f); free(u);
+		csr_free(&B);
+	}
+	// 最大固有値はべき乗法で (和は直列に取るのでスレッド数に依らない)。Chebyshev の多項式は上界の 1.05 倍まで正なので、
+	// 1 割の余裕と合わせて 15% 低く見積もっても前処理は正定値
+	double *x = X.F.x, *z = X.F.b, *y = X.F.w, *d = X.F.d, lam = 1;
+	for (int k = 0; k < n; k++) x[k] = 1 + (0.5 * sin(1.7 * k));
+	for (int it = 0; it < AMG_BPOWER; it++) {
+		csr_mul(A, 1, x, y);
+		for (int k = 0; k < n; k++) z[k] = d[k] = 0;
+		block_step(1, y, 0, 1, d, z);
+		double s0 = 0, s1 = 0;
+		for (int k = 0; k < n; k++) {
+			s0 += x[k] * x[k];
+			s1 += z[k] * z[k];
+		}
+		if (!(s1 > 0) || !(s0 > 0)) break;
+		lam = sqrt(s1 / s0);
+		for (int k = 0; k < n; k++) x[k] = z[k] / sqrt(s1);
+	}
+	X.blam = 1.1 * lam;
+}
+
+
+// ブロックで割る Chebyshev の平滑化 (高次の要素) : X.F.x += p(D⁻¹A) D⁻¹ X.F.r。X.F.r は壊される
+static void hx_smooth_blocks(void)
+{
+	amg_level_t *L = &X.F;
+	const int nv = X.nv, n = L->A.n * nv;
+	const double hi = X.blam, lo = X.blam / AMG_BRATIO;
+	const double th = (hi + lo) / 2, de = (hi - lo) / 2, sg = th / de;
+	double rho = 1 / sg;
+	int i;
+#ifdef _OPENMP
+#pragma omp parallel for if (n > AMG_NPAR)
+#endif
+	for (i = 0; i < n; i++) L->d[i] = 0;
+	block_step(nv, L->r, 0, 1 / th, L->d, L->x);
+	for (int q = 1; q < AMG_BDEG; q++) {
+		csr_mul(&L->A, nv, L->d, L->w);
+#ifdef _OPENMP
+#pragma omp parallel for if (n > AMG_NPAR)
+#endif
+		for (i = 0; i < n; i++) L->r[i] -= L->w[i];
+		const double rn = 1 / ((2 * sg) - rho);
+		block_step(nv, L->r, rn * rho, 2 * rn / de, L->d, L->x);
+		rho = rn;
+	}
+}
+
+
+// 高次の写像の検査 : ∇(x_j x_k) = x_j e_k + x_k e_j は 1 次の場なので (曲がっていない 2 次以上の要素では) 写像で厳密に表せ、
+// 回転が 0 なので S u = 0、(A, φ) -> (A + ∇p, φ - jωp) の零空間から T u = (TG) p (p は節点の値 x_j x_k を φ の基底に直したもの。
+// 泡の勾配の係数の誤りは回転に出ず、こちらでだけ見える)。写像の誤りは回数しか変えず、粗い格子ではほとんど見えないので、ずれをログに出す
+// (K は周波数領域の実部で、辺 x 辺 は S、辺 x 節点 は TG。omega M の辺 x 辺 は ωT、ω は登録した値)
+static double hx_map_defect(const crs_t *K, const crs_t *M, double omega)
+{
+	const int na = HxMap.na, np = (int)(HxN - na), nv = NNode;
+	const double *c[3] = {Xp, Yp, Zp};
+	double *u = (double *)malloc(((size_t)na + 1) * sizeof(double)), worst = 0;
+	double *y = (double *)malloc(((size_t)np + 1) * sizeof(double));
+	double *g = (double *)malloc(((size_t)np + 1) * sizeof(double));
+	for (int j = 0; j < 3; j++) {
+		for (int k = j; k < 3; k++) {
+			double um = 0, sm = 0, rm = 0, tm = 0, qm = 0;
+			// 節点の後ろは、2 次の階層的な基底では辺の中点、種別の混在の格子では詰め物の未知数 (値を使わない)
+			for (int i = 0; i < np; i++) {
+				y[i] = 0;
+				if ((i >= nv) && (HxMap.qrp == NULL)) continue;
+				const int a = ((i < nv) ? i : EdgeFrom[i - nv]), b = ((i < nv) ? i : EdgeTo[i - nv]);
+				y[i] = 0.25 * (c[j][a] + c[j][b]) * (c[k][a] + c[k][b]);
+			}
+			for (int i = 0; i < np; i++) {
+				g[i] = y[i];
+				if (HxMap.qrp == NULL) continue;
+				g[i] = 0;
+				for (int64_t p = HxMap.qrp[i]; p < HxMap.qrp[i + 1]; p++) g[i] += HxMap.qv[p] * y[HxMap.qci[p]];
+			}
+			for (int i = 0; i < na; i++) {
+				u[i] = 0;
+				for (int64_t p = HxMap.rp[i]; p < HxMap.rp[i + 1]; p++) {
+					const int a = HxMap.ci[p];
+					u[i] += (c[j][a] * HxMap.h[(3 * p) + k]) + (c[k][a] * HxMap.h[(3 * p) + j]);
+				}
+				if (fabs(u[i]) > um) um = fabs(u[i]);
+			}
+			for (int i = 0; i < na; i++) {
+				double t = 0, w = 0;
+				for (int64_t p = K->rowptr[i]; p < K->rowptr[i + 1]; p++) {
+					if (K->col[p] >= na) {
+						w -= HxOmega * K->val[p] * g[K->col[p] - na];
+						continue;
+					}
+					w += omega * M->val[p] * u[K->col[p]];
+					if (fabs(omega * M->val[p]) > tm) tm = fabs(omega * M->val[p]);
+					t += K->val[p] * u[K->col[p]];
+					if (fabs(K->val[p]) > sm) sm = fabs(K->val[p]);
+				}
+				if (fabs(t) > rm) rm = fabs(t);
+				if (fabs(w) > qm) qm = fabs(w);
+			}
+			const double d = (rm / ((sm * um) + 1e-300)) + (qm / ((tm * um) + 1e-300));
+			if (d > worst) worst = d;
+		}
+	}
+	free(u); free(y); free(g);
+	return worst;
 }
 
 
 static int hx_build(const crs_t *K, const crs_t *M, double omega, const unsigned char *fix, FILE *fp_log, const char *label)
 {
-	const int n0 = (int)K->n, ne = NEdge;
+	if (HxMap.rp == NULL) hx_map_edges();
+	const int n0 = (int)K->n, ne = HxMap.na;
 	const double sc = ((M != NULL) ? HxOmega : 1);
 	uint64_t key = matrix_key(K, M, omega, fix);
 	key = mix(key, &sc, 1);
@@ -784,16 +1126,19 @@ static int hx_build(const crs_t *K, const crs_t *M, double omega, const unsigned
 		}
 		A->rp[k + 1] = nz;
 	}
-	free(no);
 	int bad = level_setup(&X.F, X.nv);
 	if (!bad) {
-		csr_t E;
+		csr_t E, B;
 		csr_block(A, 0, X.nef, &E);
 		hx_vector_space(&E, fix);
 		csr_free(&E);
-		csr_block(A, X.nef, n, &H_PSI->L[0].A);
+		csr_block(A, X.nef, n, &B);
+		hx_scalar_space(&B, no);
+		csr_free(&B);
+		if (HxHigh) hx_blocks(K);
 		bad = (hier_build(H_VEC, 3 * X.nv, NULL, label) || hier_build(H_PSI, X.nv, NULL, label));
 	}
+	free(no);
 	if (bad) {
 		if (fp_log != NULL) fprintf(fp_log, "  %-10s multigrid : the matrix has a non-positive diagonal; Jacobi is used\n", label);
 		hx_close();
@@ -803,8 +1148,11 @@ static int hx_build(const crs_t *K, const crs_t *M, double omega, const unsigned
 	X.on = 1;
 	NSetup++;
 	if (fp_log != NULL) {
-		fprintf(fp_log, "  %-10s multigrid : %d unknowns (A-phi), auxiliary nodal systems %d x 3 (%d levels) and %d (%d levels)\n",
+		fprintf(fp_log, "  %-10s multigrid : %d unknowns (A-phi), auxiliary nodal systems %d x 3 (%d levels) and %d (%d levels)",
 			label, n, H_VEC->L[0].A.n, H_VEC->nlev, H_PSI->L[0].A.n, H_PSI->nlev);
+		if (X.nblk > 0) fprintf(fp_log, ", %d smoothing blocks", X.nblk);
+		if (HxHigh && (M != NULL)) fprintf(fp_log, ", vertex map defect %.1e", hx_map_defect(K, M, omega));
+		fprintf(fp_log, "\n");
 		fflush(fp_log);
 	}
 	return 0;
@@ -828,7 +1176,7 @@ static void hx_aux(void)
 			double s[AMG_NVMAX] = {0, 0, 0, 0, 0, 0};
 			for (int64_t p = X.R.rp[i]; p < X.R.rp[i + 1]; p++) {
 				const int64_t k = X.R.ci[p];
-				const double *h = &X.h[3 * k];
+				const double *h = &X.R.v[3 * p];
 				for (int c = 0; c < nv; c++) {
 					for (int d = 0; d < 3; d++) s[(3 * c) + d] += h[d] * r[(k * nv) + c];
 				}
@@ -840,10 +1188,9 @@ static void hx_aux(void)
 #pragma omp parallel for if (nef > AMG_NPAR)
 #endif
 		for (i = 0; i < nef; i++) {
-			const double *h = &X.h[3 * (int64_t)i];
-			for (int side = 0; side < 2; side++) {
-				const int64_t a = (side ? X.eb[i] : X.ea[i]);
-				if (a < 0) continue;
+			for (int64_t p = X.P.rp[i]; p < X.P.rp[i + 1]; p++) {
+				const int64_t a = X.P.ci[p];
+				const double *h = &X.P.v[3 * p];
 				for (int c = 0; c < nv; c++) {
 					const double *za = &z[((a * nv) + c) * 3];
 					x[((int64_t)i * nv) + c] += (h[0] * za[0]) + (h[1] * za[1]) + (h[2] * za[2]);
@@ -859,7 +1206,12 @@ static void hx_aux(void)
 #pragma omp parallel for if (ms > AMG_NPAR)
 #endif
 		for (i = 0; i < ms; i++) b[i] = r[o + i];
+		if (X.Q.n > 0) csr_mul(&X.Qt, nv, &r[o], b);
 		vcycle(H_PSI, 0);
+		if (X.Q.n > 0) {
+			csr_mul(&X.Q, nv, z, X.t);
+			z = X.t;
+		}
 #ifdef _OPENMP
 #pragma omp parallel for if (ms > AMG_NPAR)
 #endif
@@ -882,7 +1234,8 @@ static void hx_cycle(void)
 	}
 	hx_aux();
 	level_resid(&X.F, X.nv);
-	chebyshev(&X.F, X.nv, X.F.x, X.F.r);
+	if (X.nblk > 0) hx_smooth_blocks();
+	else chebyshev(&X.F, X.nv, X.F.x, X.F.r);
 	level_resid(&X.F, X.nv);
 	hx_aux();
 }
@@ -965,9 +1318,9 @@ int amg_setup(const crs_t *K, const crs_t *M, double omega, const unsigned char 
 }
 
 
-// この系に使うか : 未知数が節点の系と、eddy3d.c が登録した 1 次の辺要素の A-φ の系
+// この系に使うか : 未知数が節点の系と、登録された辺要素の A-φ の系
 int amg_use(int64_t n)
 {
 	if (!Multigrid || Direct) return 0;
-	return ((n == num_node()) || ((HxOmega >= 0) && !GaugeTree && (n == ((int64_t)NEdge + NNode))));
+	return ((n == num_node()) || ((HxOmega >= 0) && !GaugeTree && (n == HxN)));
 }

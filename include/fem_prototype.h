@@ -242,6 +242,7 @@ int amg_setup(const crs_t *, const crs_t *, double, const unsigned char *, FILE 
 void amg_apply(int64_t, const double *, double *);
 void amg_apply_c(int64_t, const double *, const double *, double *, double *);
 void hx_register(double);
+void hx_register_high(double, int64_t, hxmap_t *);
 void amg_close(void);
 void amg_count(int);
 void amg_report(FILE *);
