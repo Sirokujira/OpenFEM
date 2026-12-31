@@ -329,9 +329,12 @@ static int mt_pcg(const crs_t *A, const double *mv, const int *comp, const doubl
 	}
 	bn = sqrt(bn);
 	int it = 0, ok = (bn == 0);
+	// multigrid = 1 : 領域ごとの階数 1 の項を除いた A の前処理で足りる (外れる固有値は領域の数だけ)
+	const int amg = (!ok && amg_use(n) && (amg_setup(A, NULL, 0, fix, NULL, "") == 0));
 	double rz = 0;
+	if (amg) amg_apply(r, z);
 	for (int i = 0; i < n; i++) {
-		z[i] = (fix[i] ? 0 : r[i] / dg[i]);
+		if (!amg) z[i] = (fix[i] ? 0 : r[i] / dg[i]);
 		p[i] = z[i];
 		rz += r[i] * z[i];
 	}
@@ -355,14 +358,16 @@ static int mt_pcg(const crs_t *A, const double *mv, const int *comp, const doubl
 			rn += r[i] * r[i];
 		}
 		if (sqrt(rn) <= (tol * bn)) { ok = 1; break; }
+		if (amg) amg_apply(r, z);
 		for (int i = 0; i < n; i++) {
-			z[i] = (fix[i] ? 0 : r[i] / dg[i]);
+			if (!amg) z[i] = (fix[i] ? 0 : r[i] / dg[i]);
 			rz2 += r[i] * z[i];
 		}
 		const double be = rz2 / rz;
 		rz = rz2;
 		for (int i = 0; i < n; i++) p[i] = z[i] + (be * p[i]);
 	}
+	if (amg) amg_count(it);
 	free(r); free(z); free(p); free(q); free(dg); free(dk);
 	return (ok ? it : -1);
 }

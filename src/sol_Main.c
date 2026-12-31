@@ -111,6 +111,8 @@ int main(int argc, char *argv[])
 		error_check(ierr, prompt);
 	}
 
+	amg_report(fp_log);
+
 	const double t2 = cputime();
 
 	// 出力 (rank 0 だけが書く)

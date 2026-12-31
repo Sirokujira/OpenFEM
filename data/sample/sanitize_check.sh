@@ -22,6 +22,10 @@ for m in bar_hex3 bar_mix_tri3; do
 	awk -v m="$m" '/^mesh/ { print "mesh = " m ".msh"; next } /^analysis/ { print "gauge = 1"; print "direct = 1" } { print }' \
 		"$SRC/bar_eddy.ofe" > "direct/direct_$m.ofe"
 done
+# マルチグリッドの前処理 (実対称・複素対称・J-A・過渡解析・高次の熱連成)
+for b in microstrip coax_p3 plate2d_ac strip_ja_loop lamination_step; do
+	sed 's/^analysis = /multigrid = 1\nanalysis = /' "$SRC/$b.ofe" > "direct/mg_$b.ofe"
+done
 n=0; bad=0; slow=0
 for f in "$SRC"/*.ofe direct/*.ofe; do
 	b=$(basename "$f")

@@ -594,6 +594,7 @@ int input_data(FILE *fp)
 	NlRelax = 1.0;
 
 	Direct = 0;
+	Multigrid = 0;
 	Solver.maxiter = 10000;
 	Solver.nout = 100;
 	Solver.converg = 1e-9;
@@ -990,6 +991,10 @@ int input_data(FILE *fp)
 		else if (!strcmp(strkey, "direct")) {
 			// direct = 0|1  : 直接解法 (sparse_ldl.c) を使う
 			Direct = (to_i(token[2]) != 0);
+		}
+		else if (!strcmp(strkey, "multigrid")) {
+			// multigrid = 0|1  : 反復解法の前処理に代数的マルチグリッド (amg.c) を使う
+			Multigrid = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "bertotti")) {
 			// bertotti = <material_id> <kh> <alpha> <ke> [<d>]
@@ -2196,6 +2201,15 @@ int input_data(FILE *fp)
 			input_warn("radiation has no effect without thermal (it is only read by "
 				"the electro-thermal coupling)");
 		}
+	}
+	// 反復解法の前処理。直接解法とは両立しない (どちらを使うのか分からない)。節点の系を反復で解かない解析では効かない
+	// (構造格子・非構造格子の両方に効くように、非構造格子の早期 return より前に置く)
+	if (Multigrid && Direct) {
+		printf("%s\n", "*** multigrid = 1 (a preconditioner of the iterative solver) cannot be combined with direct = 1");
+		return 1;
+	}
+	if (Multigrid && !ThermalOn && !(Analysis & (ANALYSIS_C | ANALYSIS_L | ANALYSIS_R | ANALYSIS_M | ANALYSIS_F))) {
+		input_warn("multigrid has no effect with analysis A / E / P (it is a preconditioner for systems with nodal unknowns)");
 	}
 	// 電流の波形は時間発展でしか意味が無い (定常では t が無い)
 	if ((WaveN > 0) && !TransientOn) {

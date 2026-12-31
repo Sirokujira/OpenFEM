@@ -2,6 +2,7 @@
 solver_cg.c
 
 対角スケーリング前処理付き共役勾配法 (Jacobi-PCG)。
+`multigrid = 1` で節点の系なら、前処理は代数的マルチグリッド (amg.c)。
 
 Dirichlet 節点 (fix[] != 0) は恒等行として扱い、右辺を 0 にしておくことで
 解が自動的に 0 になる (未知量は自由節点のみ)。剛性行列そのものは書き換えない
@@ -55,6 +56,8 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 		if (fix[i] || (d[i] <= 0)) d[i] = 1;
 	}
 
+	const int amg = (amg_use(n) && (amg_setup(A, NULL, 0, fix, fp_log, label) == 0));
+
 	// 初期値 x = 0 -> r = b
 #ifdef _OPENMP
 #pragma omp parallel for
@@ -76,6 +79,10 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 	for (i = 0; i < n; i++) {
 		z[i] = r[i] / d[i];
 		p[i] = z[i];
+	}
+	if (amg) {
+		amg_apply(r, z);
+		memcpy(p, z, n * sizeof(double));
 	}
 	double rz = dotprod(r, z, n);
 
@@ -110,11 +117,14 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 			break;
 		}
 
+		if (amg) amg_apply(r, z);
+		else {
 #ifdef _OPENMP
 #pragma omp parallel for
 #endif
-		for (i = 0; i < n; i++) {
-			z[i] = r[i] / d[i];
+			for (i = 0; i < n; i++) {
+				z[i] = r[i] / d[i];
+			}
 		}
 		const double rznew = dotprod(r, z, n);
 		const double beta = rznew / rz;
@@ -134,6 +144,7 @@ int solver_cg(const crs_t *A, const double *b, double *x, const unsigned char *f
 		fflush(fp_log);
 	}
 
+	if (amg) amg_count(iter);
 	free(r); free(p); free(q); free(z); free(d);
 
 	return (converged ? iter : -iter);
