@@ -230,6 +230,12 @@ double ja_linear_energy(const double *);
 int solver_cg(const crs_t *, const double *, double *, const unsigned char *,
 	int, int, double, FILE *, const char *);
 
+// sparse_ldl.c
+void sldl_analyze(sldl_t *, const crs_t *, const unsigned char *);
+int sldl_factor(sldl_t *, const crs_t *, const crs_t *, double, double *);
+void sldl_solve(const sldl_t *, const double *, const double *, double *, double *);
+void sldl_free(sldl_t *);
+
 // solver_direct.c
 int solver_direct_open(chol_t *, const crs_t *, const unsigned char *, FILE *, const char *);
 double solver_direct_step(const chol_t *, const crs_t *, const double *, double *, const unsigned char *, double *);

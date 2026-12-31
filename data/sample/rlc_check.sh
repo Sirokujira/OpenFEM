@@ -46,8 +46,9 @@
 #   coax_p2        : 粗い同軸 (nr=4, nt=12) を曲がった 2 次要素で (許容 0.3%)
 #                    + 同じ格子の 1 次要素より 10 倍以上良いこと
 #   mesh order     : 次数の混在・2 次格子への analysis=A・1 次三角形を弾くこと
-#   direct         : 直接解法 (RCM + スカイライン Cholesky) が反復解法と
-#                    完全一致すること (実対称の 9 ケース)
+#   direct         : 直接解法 (近似最小次数 + マルチフロンタル LDL^T) が反復解法と
+#                    完全一致すること (実対称の 9 ケース) + 充填の量 + スレッド数に
+#                    依らずビット一致 + 以前のスカイラインでは解けなかった大きさの箱
 #   hdf5           : 系列の HDF5 出力 (任意依存)。既存の出口と同じ数字が入って
 #                    いること (ofe_sweep.csv / ofe.log の履歴 / ofe_field.vtk)。
 #                    HDF5 無しのビルドでは「弾かれること」だけ見て skip する
@@ -560,12 +561,12 @@ for pair in "1e3 6.896552e-01 2.932153e-07" \
 	compare "L(f=$1) [H/m]" "$(value_of Lf)" "$3" 0.002
 done
 
-# 直接解法 (RCM + スカイライン Cholesky)。**反復解法と同じ答えになること**を
+# 直接解法 (近似最小次数 + マルチフロンタル LDL^T)。**反復解法と同じ答えになること**を
 # 恒等式に使う。既存のケースにそのまま適用でき、閉形式も許容誤差も要らない。
 # 構造格子・非構造格子 (3 次元 / 断面 2 次元)・異方性・非線形をひと通り通す
 echo "[direct] the direct solver must agree with the iterative one"
 # direct_same <ケース> [nolog]
-#   既定では「プロファイルの報告がログに出ること」も見て、黙って反復解法に
+#   既定では「分解の報告がログに出ること」も見て、黙って反復解法に
 #   落ちていないことを確かめる。非線形 (B-H) の内側解法だけはログハンドルを
 #   渡していないので報告が出ない。そのケースは nolog を付けて値の一致だけ見る
 #   (経路が通っていることは他の 8 ケースで担保している)
@@ -577,7 +578,7 @@ direct_same() {
 		status=1
 		return
 	fi
-	if [ "$2" != nolog ] && ! grep -q "direct : profile" "$WORK/ofe.log"; then
+	if [ "$2" != nolog ] && ! grep -q "direct : sparse" "$WORK/ofe.log"; then
 		echo "  $1 : the direct solver was not used -> NG" >&2
 		status=1
 		return
@@ -602,51 +603,54 @@ direct_same plate2d_p2
 direct_same plate2d_p3
 # 非線形 (B-H) の内側でも使えること (内側解法はログを取らないので nolog)
 direct_same plate_line_bh nolog
-# **RCM が実際に効いていることも見る。** 並べ替えを外して密に詰めても答えは
-# 正しいままなので、値の一致だけでは検出できない (実測: first[] を全部 0 に
-# する変異が全緑で通った)。平均帯幅が節点数の 1/4 未満であることを assert する
-# (密なら (n+1)/2 = 816 になる。RCM 有りの実測は 57.1)
-sed 's/^analysis = /direct = 1\nanalysis = /' "$SRC/coax_tet.ofe" > "$WORK/dbw.ofe"
-(cd "$WORK" && "$OFE" -n 2 dbw.ofe > /dev/null)
-res=$(awk '/direct : profile/ { for (i = 1; i <= NF; i++) if ($i == "bandwidth") bw = $(i+2) }
-	END { if (bw == "") { printf "NG (no report)" }
-	      else printf "%s (mean bandwidth %.1f, dense would be 816)",
-	                  ((bw < 1632 / 4) ? "OK" : "NG"), bw }' "$WORK/ofe.log")
-echo "  RCM reduces the profile : $res"
-case "$res" in NG*) status=1 ;; esac
-# **Sloan と RCM の小さい方を使っていること。** 並べ替えは性能のためだけなので
-# 値の一致では何も検査できない。使ったプロファイル (分解の報告) が両者の最小値に
-# 一致することを、Sloan が勝つ格子 (構造格子 3 次元) と RCM が勝つ格子 (2 次四面体)
-# の両方で見る。性能そのものも assert する: 構造格子では RCM の 0.85 倍未満
-# (実測 0.80。Sloan の優先度の更新を 1 つ落とすと 0.89、距離の符号を逆にすると
-# 0.90 で、どちらも答えは正しいまま)、四面体 (box_tet) ではプロファイルが 19611 以下
-# (並べ替えは浮動小数点を使わない整数の計算なので OS に依らず決まる。擬似周辺節点の
-# 探索を外すと 20011。**構造格子では次数最小の節点 (角) が最初から周辺なので、
-# この誤りは非構造格子でしか出ない**。並べ替えを改良して小さくなるのは構わない)
-ord_check() {	# ord_check <ケース> <期待する勝者> [<上限の比>] [<プロファイルの上限>]
+# **並べ替えが効いていることも見る。** 並べ替えは性能のためだけなので、壊れても答えは正しいままで、
+# 値の一致では何も検査できない。L の要素の数とフロントの数を assert する (整数の計算なので OS に依らず
+# 決まる。改良して小さくなるのは構わない)。上限は実測 + 2%。埋め込んだ誤りの実測は README の「直接解法」
+direct_run() {	# direct_run <ケース> <スレッド数> : 結果は $WORK/ofe.log / ofe.out
 	sed 's/^analysis = /direct = 1\nanalysis = /' "$SRC/$1.ofe" > "$WORK/dord.ofe"
-	if ! (cd "$WORK" && "$OFE" -n 2 dord.ofe > /dev/null 2>&1); then
-		echo "  ordering on $1 : the run failed -> NG" >&2; status=1; return
+	(cd "$WORK" && "$OFE" -n "$2" dord.ofe > /dev/null 2>&1)
+}
+fill_check() {	# fill_check <ケース> <L の要素の数の上限> <フロントの数の上限>
+	if ! direct_run "$1" 2; then
+		echo "  fill on $1 : the run failed -> NG" >&2; status=1; return
 	fi
-	res=$(awk -v want="$2" -v lim="${3:-0}" -v cap="${4:-0}" '
-		/ordering : RCM profile/ && (w == "") { for (i = 1; i <= NF; i++) { if (($i == "RCM") && (r == "")) r = $(i+3); if (($i == "Sloan") && (s == "")) s = $(i+3) }
-		                                        w = $NF }
-		/direct : profile =/ && (u == "") { for (i = 1; i <= NF; i++) if ($i == "profile") u = $(i+2) }
-		END { if ((r == "") || (u == "")) { printf "NG (no report)"; exit }
-		      m = ((s + 0) < (r + 0)) ? s : r
-		      ok1 = ((u + 0) == (m + 0)) && (w == want)
-		      ok2 = ((lim == 0) || ((u + 0) < lim * (r + 0))) && ((cap == 0) || ((u + 0) <= (cap + 0)))
-		      ok = ok1 && ok2
-		      printf "%s (RCM %d, Sloan %d, used %d by %s)", ok ? "OK" : "NG", r, s, u, w }' "$WORK/ofe.log")
-	echo "  ordering on $1 : the smaller of RCM / Sloan : $res"
+	res=$(awk -v cap="$2" -v cf="$3" '
+		/direct : sparse/ && (z == "") { for (i = 1; i <= NF; i++) { if ($i == "nonzeros") z = $(i+2) + 0; if ($i == "fronts") f = $(i+2) + 0 } }
+		END { if (z == "") { printf "NG (no report)"; exit }
+		      printf "%s (%d nonzeros <= %d, %d fronts <= %d)", ((z <= cap + 0) && (f <= cf + 0)) ? "OK" : "NG", z, cap, f, cf }' "$WORK/ofe.log")
+	echo "  fill of the factor on $1 : $res"
 	case "$res" in NG*) status=1 ;; esac
 }
-ord_check parallel_plate Sloan 0.85
 for m in "$SRC"/*.msh; do [ -f "$m" ] && cp "$m" "$WORK/"; done
-ord_check box_tet Sloan 0 19611
-ord_check box_p2 RCM
+fill_check parallel_plate 136200 71
+fill_check coax_tet 74100 131
+fill_check box_tet 23600 32
+fill_check box_p2 23200 34
+# **以前の方式 (スカイライン) では大きすぎて断っていた箱** (30 x 30 x 30 分割、抵抗の厳密解 d / (σ A))。
+# フロントが大きいので OpenMP の経路も通る。演算の順はスレッド数に依らないので ofe.out は 1 / 4 スレッドでバイト一致
+sed 's/^analysis = /direct = 1\nanalysis = /; s/^xmesh.*/xmesh = 0 30 1e-3/; s/^ymesh.*/ymesh = 0 30 1e-3/; s/^zmesh.*/zmesh = 0 30 0.2e-3/' \
+	"$SRC/resistor_bar.ofe" > "$WORK/dbig.ofe"
+if (cd "$WORK" && "$OFE" -n 1 dbig.ofe > /dev/null && cp ofe.out dbig1.out && "$OFE" -n 4 dbig.ofe > /dev/null && "$OFE_POST" > /dev/null); then
+	compare "direct, 30 x 30 x 30 cells : R = d / (sigma A) [ohm]" "$(value_of R)" 0.2 1e-8
+	if cmp -s "$WORK/dbig1.out" "$WORK/ofe.out"; then
+		echo "  direct, 30 x 30 x 30 cells : 1 and 4 threads give a byte-identical ofe.out : OK"
+	else
+		echo "  direct, 30 x 30 x 30 cells : the answer depends on the number of threads -> NG" >&2; status=1
+	fi
+else
+	echo "  direct, 30 x 30 x 30 cells : the run failed -> NG" >&2; status=1
+fi
+# L が大きすぎる格子は、確保する前に見積もりを書いて断る
+sed 's/ 30 / 70 /' "$WORK/dbig.ofe" > "$WORK/dhuge.ofe"
+if (cd "$WORK" && "$OFE" -n 2 dhuge.ofe > dhuge.txt 2>&1); then
+	echo "  a mesh whose factor needs several GB was accepted -> NG" >&2; status=1
+elif grep -q "the factor is too large" "$WORK/dhuge.txt"; then
+	echo "  a mesh whose factor needs several GB is refused with the estimate : OK"
+else
+	echo "  a mesh whose factor needs several GB : wrong message -> NG" >&2; status=1
+fi
 
-# 複素対称系 (F / A) の直接解法 (スカイライン **LDL^T**)。
+# 複素対称系 (F / A) の直接解法 (**LDL^T**)。
 #
 # 実対称のときと違い rlc.csv はバイト単位では一致しない。この系は
 # ‖A‖‖x‖ >> ‖b‖ (低周波では ωM << K) なので、後退安定な分解でも相対残差は
@@ -668,7 +672,7 @@ direct_close() {	# direct_close <ラベル> <反復の .ofe> <直接の .ofe> <�
 		return
 	fi
 	grep -v '^title' "$WORK/rlc.csv" > "$WORK/di.csv"
-	if ! grep -q "direct : profile" "$WORK/ofe.log"; then
+	if ! grep -q "direct : sparse" "$WORK/ofe.log"; then
 		echo "  $1 : the direct solver was not used -> NG" >&2
 		status=1
 		return
@@ -4815,6 +4819,12 @@ for o in 5 6; do
 	grep -v '^#' "$SRC/bar_eddy.ofe" | awk -v m="bar_mix_tri${o}c.msh" '/^mesh/{print "mesh = " m; next} /^frequency/{print "frequency = 1e5"; next} /^analysis/{print "gauge = 1"; print "direct = 1"} {print}' > "$WORK/h67m.ofe"
 	rm -f "$WORK/rlc.csv"
 	(cd "$WORK" && "$OFE" -n 2 h67m.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1) || true
+	if [ "$o" = 6 ]; then
+		# 種別の混在では要素の自由度を最大 (六面体) にそろえる。詰め物の 0 を計算していないこと (答えは同じで 10 倍遅くなるだけ)
+		res=$(awk '/padded size/ { v = $4 } END { printf "%s (%s %%)", ((v != "") && (v + 0 < 25)) ? "OK" : "NG", v }' "$WORK/ofe.log" 2> /dev/null || true)
+		echo "  A, mixed tet + hex + prism bar, order 6 : the padding of the element matrices is skipped : ${res:-NG (no log)}"
+		case "$res" in OK*) ;; *) status=1 ;; esac
+	fi
 	eval "m_$o=\$(awk -F, -v re=\"\$hbre\" '\$1 == \"Rf\" && NF == 2 { f = 1; next } f && \$1 == \"1\" { r = \$2; exit } END { if (r == \"\") { print 1; exit } d = r / re - 1; if (d < 0) d = -d; printf \"%.3e\", d }' \"\$WORK/rlc.csv\" 2> /dev/null || echo 1)"
 done
 res=$(awk -v a="$m_5" -v b="$m_6" 'BEGIN { printf "%s (R : order 5 %.2e, order 6 %.2e)", ((a > 10 * b) && (b < 1e-6)) ? "OK" : "NG", a, b }')
@@ -5097,6 +5107,17 @@ grep -v '^#' "$SRC/thermal_ac.ofe" | awk '/^mesh/{print "mesh = bar_hex6c.msh"; 
 tacd_run tacd_in.ofe 1
 compare "AC heating, order-6 hexahedra, alpha = 0, direct : R == the 1-D exact solution [ohm]" "$(th_r)" "$(awk -v f=1e5 -f "$SRC/bar_eddy_z.awk" | awk '{print $1}')" 1e-6
 th_energy "AC heating, order-6 hexahedra, direct"
+# 7 次の種別混在 : 行列の条件が悪く、R が分解の丸めで 1e-9 前後揺れる。**熱の反復の許容を分解の真の残差から決めないと終わらない**
+# (許容 1e-10 のままだと、偶然その下に入るまで続く : 7.5 A で 13 回、30 A では 15 回でも終わらない、実測)。
+# 温度がほとんど上がらない 7.5 A で外側の反復の回数を見る (実測 3 回、上限 8)
+grep -v '^#' "$SRC/thermal_ac.ofe" | awk '/^mesh/{print "mesh = bar_mix_tri7c.msh"; next} {print}' > "$WORK/tacd_in.ofe"
+# 時間でなく反復の上限 (8 回) で止める (macOS に timeout コマンドは無い)
+awk '/^analysis/ { print "gauge = 1"; print "direct = 1" } /^thermal/ { print "thermal = 7.5 8"; next } {print}' "$WORK/tacd_in.ofe" > "$WORK/tacd.ofe"
+rm -f "$WORK/ofe.log"
+(cd "$WORK" && "$OFE" -n 2 tacd.ofe > /dev/null 2>&1) || true
+res=$(awk 'NF == 4 && $1 ~ /^[0-9]+$/ && $4 ~ /e[-+]/ { n = $1 } /normal end/ { e = 1 } END { printf "%s (%d iterations)", (e && (n > 1) && (n <= 8)) ? "OK" : "NG", n }' "$WORK/ofe.log" 2> /dev/null || true)
+echo "  AC heating, order-7 mixed mesh, direct : the outer iteration stops at the accuracy of the factorization : ${res:-NG (no log)}"
+case "$res" in OK*) ;; *) status=1 ;; esac
 # (4) 弾くべき入力
 # (定常の掃引は解く : [frequencysweep + bh / thermal]。過渡解析との併用だけ弾く)
 awk '/^frequency/{print "frequencysweep = 1e4 1e5"; next} /^thermal/{print; print "heatcap = 2 3.4e6"; print "transient = 1e-3 2"; next} {print}' "$SRC/thermal_ac.ofe" > "$WORK/tacx_sw.ofe"

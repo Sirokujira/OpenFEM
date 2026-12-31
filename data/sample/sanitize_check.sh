@@ -13,8 +13,17 @@ export ASAN_OPTIONS UBSAN_OPTIONS
 mkdir -p "$WORK"
 cp "$SRC"/*.msh "$WORK/"
 cd "$WORK" || exit 1
+# サンプルに無い経路 : 直接解法 (実対称・複素対称・行列の 1 辺が 48 列を越えるフロント・種別の混在の詰め物)
+mkdir -p direct
+for b in parallel_plate box_tet plate2d_ac; do
+	sed 's/^analysis = /direct = 1\nanalysis = /' "$SRC/$b.ofe" > "direct/direct_$b.ofe"
+done
+for m in bar_hex3 bar_mix_tri3; do
+	awk -v m="$m" '/^mesh/ { print "mesh = " m ".msh"; next } /^analysis/ { print "gauge = 1"; print "direct = 1" } { print }' \
+		"$SRC/bar_eddy.ofe" > "direct/direct_$m.ofe"
+done
 n=0; bad=0; slow=0
-for f in "$SRC"/*.ofe; do
+for f in "$SRC"/*.ofe direct/*.ofe; do
 	b=$(basename "$f")
 	cp "$f" "$b"
 	timeout "$LIMIT" "$OFE" -n 2 "$b" > san.txt 2>&1

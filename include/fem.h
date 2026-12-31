@@ -207,13 +207,25 @@ typedef struct {
 	double  *val;				// [nnz]
 } crs_t;
 
-// 実対称の直接解法 (スカイライン Cholesky) の分解。係数行列が変わらない過渡解析で刻みごとに使い回す
+// 一般の疎行列の LDL^T (sparse_ldl.c)
 typedef struct {
-	int      n;
-	int32_t *perm, *ip, *first;
-	int64_t *sp;
-	double  *L;
-	double   pmin;		// ピボットの桁落ち (s_i / a_ii の最小。特異な系で 0 に近づく)
+	int      n, nf;		// 未知数の数、固定していない未知数の数
+	int32_t *perm, *ip;	// k 番目に消去する未知数、その逆 (固定した未知数は -1)
+	int      ns;		// スーパーノードの数
+	int32_t *sfirst;	// [ns+1] 最初の列
+	int32_t *sch, *ssib;	// 消去木 (最初の子、次の兄弟)
+	int64_t *rp;		// [ns+1] ri の範囲
+	int32_t *ri;		// 対角ブロックより下の行
+	int64_t *lp;		// [ns+1] Lr / Li の範囲 (行優先の長方形)
+	double  *Lr, *Li, *dr, *di;
+	int64_t  nnz;		// L の要素の数
+	double   flops, peak;	// 分解の演算の数、フロントの置き場所の最大 (要素の数)
+} sldl_t;
+
+// 実対称の直接解法の分解。係数行列が変わらない過渡解析で刻みごとに使い回す
+typedef struct {
+	sldl_t   S;
+	double   pmin;		// ピボットの桁落ち (d_i / a_ii の最小。特異な系で 0 に近づく)
 } chol_t;
 
 // ---- グローバル ----
@@ -366,9 +378,9 @@ EXTERN conductor_t *Conductor;
 EXTERN int NPort;				// ポート数 (= 導体番号の最大値、基準導体 0 を除く)
 
 EXTERN solver_t Solver;
-// 直接解法 (RCM + スカイライン Cholesky)。1 : 反復解法の代わりに使う (既定 0)。
-// 実対称正定値の系 (C / L / R / M) 専用。渦電流 (F / A) の複素系は COCG のまま
+// 直接解法 (solver_direct.c)。1 : 反復解法の代わりに使う (既定 0)。A は gauge = 1 が要る
 EXTERN int Direct;
+EXTERN double DirectResid;		// 最後の複素対称の直接解法の真の相対残差 (熱連成の収束判定の下限に使う)
 
 EXTERN int Analysis;			// ANALYSIS_* のビット OR
 EXTERN char Tline;				// 'X'/'Y'/'Z' : 単位長あたりで出力、0 : 絶対値

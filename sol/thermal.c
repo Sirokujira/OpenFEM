@@ -2643,6 +2643,9 @@ static double th_tol(void)
 		for (int m = 0; m < NMaterial; m++) {
 			if ((Material[m].nbh[0] > 0) && (ThermalTol < (10 * NlTol))) return 10 * NlTol;
 		}
+		// 直接解法でも、悪条件の系では R が分解の丸めで揺れる (7 次の混在の棒 : 残差 1e-10 で dR/R が 1e-9 前後のまま
+		// 何回でも続いた、実測)。真の残差の 30 倍より細かくは決まらないものとして扱う (6 次の同じ棒で 2e-10)
+		if (Direct && (ThermalTol < (30 * DirectResid))) return 30 * DirectResid;
 	}
 	return ThermalTol;
 }
