@@ -236,6 +236,14 @@ int sldl_factor(sldl_t *, const crs_t *, const crs_t *, double, double *);
 void sldl_solve(const sldl_t *, const double *, const double *, double *, double *);
 void sldl_free(sldl_t *);
 
+// amg.c
+int amg_use(int64_t);
+int amg_setup(const crs_t *, const crs_t *, double, const unsigned char *, FILE *, const char *);
+void amg_apply(const double *, double *);
+void amg_close(void);
+void amg_count(int);
+void amg_report(FILE *);
+
 // solver_direct.c
 int solver_direct_open(chol_t *, const crs_t *, const unsigned char *, FILE *, const char *);
 double solver_direct_step(const chol_t *, const crs_t *, const double *, double *, const unsigned char *, double *);

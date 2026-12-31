@@ -68,6 +68,7 @@ set(SOL_SOURCES
     sol/solver_cg.c
     sol/solver_direct.c
     sol/sparse_ldl.c
+	sol/amg.c
     sol/solver_cocg.c
     sol/solve.c
     sol/thermal.c

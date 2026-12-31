@@ -225,6 +225,17 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 	double rzr, rzi;
 	cdot(rr, ri, zr, zi, n, &rzr, &rzi);
 
+	// 断面 2 次元の渦電流 (節点の系) : 実の K + ωM のマルチグリッドを実部と虚部に掛ける。実対称なので
+	// 共役を取らない双一次形式の COCG にそのまま使える
+	const int amg = (amg_use(n) && (amg_setup(K, M, omega, fix, fp_log, label) == 0));
+	if (amg) {
+		amg_apply(rr, zr);
+		amg_apply(ri, zi);
+		memcpy(pr, zr, n * sizeof(double));
+		memcpy(pi, zi, n * sizeof(double));
+		cdot(rr, ri, zr, zi, n, &rzr, &rzi);
+	}
+
 	int iter = 0;
 	double resid = 1;
 	int converged = 0;
@@ -262,11 +273,17 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 			break;
 		}
 
+		if (amg) {
+			amg_apply(rr, zr);
+			amg_apply(ri, zi);
+		}
+		else {
 #ifdef _OPENMP
 #pragma omp parallel for
 #endif
-		for (i = 0; i < n; i++) {
-			cdiv(rr[i], ri[i], dr[i], di[i], &zr[i], &zi[i]);
+			for (i = 0; i < n; i++) {
+				cdiv(rr[i], ri[i], dr[i], di[i], &zr[i], &zi[i]);
+			}
 		}
 		double nr, ni;
 		cdot(rr, ri, zr, zi, n, &nr, &ni);
@@ -296,6 +313,7 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 	free(zr); free(zi); free(dr); free(di);
 	free(w1); free(w2); free(w3); free(w4);
 
+	if (amg) amg_count(iter);
 	if (CgSolves == 0) CgFirst = iter;
 	CgSolves++;
 	CgTotal += iter;

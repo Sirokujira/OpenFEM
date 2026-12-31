@@ -380,6 +380,7 @@ EXTERN int NPort;				// ポート数 (= 導体番号の最大値、基準導体 
 EXTERN solver_t Solver;
 // 直接解法 (solver_direct.c)。1 : 反復解法の代わりに使う (既定 0)。A は gauge = 1 が要る
 EXTERN int Direct;
+EXTERN int Multigrid;			// 1 : 節点の系の反復解法の前処理に代数的マルチグリッド (amg.c) を使う (既定 0 = 対角)
 EXTERN double DirectResid;		// 最後の複素対称の直接解法の真の相対残差 (熱連成の収束判定の下限に使う)
 
 EXTERN int Analysis;			// ANALYSIS_* のビット OR

@@ -55,6 +55,8 @@
 #   direct F/A     : 複素対称系の直接解法 (LDL^T)。反復解法と一致すること
 #                    (F の構造格子・三角形格子、3 次元 A-φ) + 分解の残差が
 #                    小さいこと + ゲージ固定なしの A を弾くこと
+#   multigrid      : 反復解法のマルチグリッドの前処理。反復回数が格子の細かさ・薄い層・次数に
+#                    ほとんど依らないこと + 答えが対角の前処理と同じこと + 弾く / 警告の両方向
 #   gmsh 4.1       : 同じ形状を Gmsh 2.2 と 4.1 で書いた結果が完全一致すること (3.0 は [gmsh binary] の節)
 #                    (+ $Entities 欠落と、ヘッダだけバイナリを名乗る
 #                    ファイルを弾くこと)
@@ -731,6 +733,99 @@ if ! (cd "$WORK" && "$OFE" -n 2 dir_a0.ofe 2>&1 | grep -q "requires gauge = 1");
 	echo "  *** it was rejected for a different reason than the missing gauge" >&2
 	status=1
 fi
+
+# ---- 反復解法のマルチグリッドの前処理 (multigrid = 1) ----
+#
+# 前処理は答えを変えないので、値の一致だけでは何も検査できない。**反復回数**を見る :
+#   (a) 格子を 2 倍に細かくしても増えない (対角の前処理では 434 回 -> 873 回)
+#   (b) 薄い層 (縦横比 100) でも少ない — 強いつながりの判定の誤りはここで大きく出る (22 回 -> 171 回)
+#   (c) 高次の要素・複素対称の F・Newton・J-A・過渡解析・熱伝導の経路でも効いている
+# 上限は実測 + 2 割程度。値は対角の前処理と rlc.csv / ofe_transient.csv の数字ごとに 1e-7 以内
+echo "[multigrid] algebraic multigrid preconditioner : iteration counts and unchanged results"
+for m in "$SRC"/*.msh; do [ -f "$m" ] && cp "$m" "$WORK/"; done
+mg_diff() {	# mg_diff <a> <b> : 数字ごとの相対差の最大 (数の個数が違えば DIFFERENT)
+	awk 'FNR == NR { a[++n] = $0; next } { b[++m] = $0 }
+		END { if ((n != m) || (n == 0)) { print "DIFFERENT"; exit }
+			for (i = 1; i <= n; i++) { k = split(a[i], x, /[ ,]+/); l = split(b[i], y, /[ ,]+/)
+				if (k != l) { print "DIFFERENT"; exit }
+				for (j = 1; j <= k; j++) if (x[j] != y[j]) { u = x[j] + 0; v = y[j] + 0
+					if ((x[j] !~ /^[-+0-9.]/) || (u == 0)) { print "DIFFERENT"; exit }
+					d = (u - v) / u; if (d < 0) d = -d; if (!(d <= e)) e = d } }
+			printf "%.1e", e }' "$1" "$2"
+}
+mg_check() {	# mg_check <ラベル> <入力> <平均の反復回数の上限> <使った階層の数 (- なら見ない)> [<比べるファイル>]
+	f=${5:-rlc.csv}
+	awk '/^analysis/ { print "multigrid = 1" } { print }' "$2" > "$WORK/mg1.ofe"
+	cp "$2" "$WORK/mg0.ofe"
+	rm -f "$WORK/mg0.out" "$WORK/mg1.out"
+	for k in 0 1; do
+		rm -f "$WORK/ofe.log" "$WORK/$f"
+		(cd "$WORK" && "$OFE" -n 2 mg$k.ofe > /dev/null 2>&1 && "$OFE_POST" > /dev/null 2>&1 && cp "$f" mg$k.out) || true
+	done
+	d=$(mg_diff "$WORK/mg0.out" "$WORK/mg1.out" 2> /dev/null || true)
+	res=$(awk -v cap="$3" -v h="$4" -v d="$d" '/^multigrid :/ { nh = $3; it = $7 }
+		END { ok = (it != "") && (it + 0 <= cap + 0) && (d != "") && (d != "DIFFERENT") && (d + 0 <= 1e-7) && ((h == "-") || (nh + 0 == h + 0))
+			printf "%s (%s iterations on average <= %s, %s hierarchies, difference %s)", ok ? "OK" : "NG", it, cap, nh, d }' "$WORK/ofe.log" 2> /dev/null || true)
+	echo "  $1 : ${res:-NG (no log)}"
+	case "$res" in OK*) ;; *) status=1 ;; esac
+}
+sed 's/^analysis = .*/analysis = C/' "$SRC/microstrip.ofe" > "$WORK/mgm1.ofe"
+sed 's/^xmesh.*/xmesh = -4e-3 60 -1e-3 160 1e-3 60 4e-3/; s/^ymesh.*/ymesh = 0 32 0.4e-3 4 0.435e-3 120 4e-3/; s/^zmesh.*/zmesh = 0 2 1e-4/' "$WORK/mgm1.ofe" > "$WORK/mgm2.ofe"
+mg_check "microstrip" "$WORK/mgm1.ofe" 15 1
+mg_check "microstrip, every cell halved" "$WORK/mgm2.ofe" 19 1
+mg_check "coupled_microstrip (C and L, 2 ports : the hierarchy is reused)" "$SRC/coupled_microstrip.ofe" 15 2
+mg_check "plate_line_dc (cells of aspect ratio 100)" "$SRC/plate_line_dc.ofe" 27 1
+mg_check "coax_p3 (order-3 tetrahedra)" "$SRC/coax_p3.ofe" 33 2
+mg_check "plate2d_p2 (6-node triangles, M)" "$SRC/plate2d_p2.ofe" 22 1
+mg_check "plate_line_ac (F, complex symmetric)" "$SRC/plate_line_ac.ofe" 15 1
+mg_check "plate2d_ac (F, triangles)" "$SRC/plate2d_ac.ofe" 20 1
+mg_check "plate_line_bh (Newton)" "$SRC/plate_line_bh.ofe" 31 -
+mg_check "strip_ja_loop (hysteresis)" "$SRC/strip_ja_loop.ofe" 23 -
+mg_check "lamination_step (M, transient, eddy currents)" "$SRC/lamination_step.ofe" 27 1 ofe_transient.csv
+mg_check "thermal_neck (electro-thermal)" "$SRC/thermal_neck.ofe" 14 -
+# 前処理はスレッド数に依らない (反復回数が同じ)
+for n in 1 4; do
+	awk '/^analysis/ { print "multigrid = 1" } { print }' "$WORK/mgm2.ofe" > "$WORK/mg1.ofe"
+	(cd "$WORK" && "$OFE" -n $n mg1.ofe > /dev/null 2>&1) || true
+	eval "mg_n$n=\$(awk '/^multigrid :/ { print \$7 }' \"\$WORK/ofe.log\")"
+done
+if [ -n "$mg_n1" ] && [ "$mg_n1" = "$mg_n4" ]; then echo "  1 and 4 threads take the same number of iterations : OK ($mg_n1)"
+else echo "  1 and 4 threads take $mg_n1 / $mg_n4 iterations -> NG" >&2; status=1; fi
+# 既定では使わない
+if (cd "$WORK" && "$OFE" -n 2 mgm1.ofe > /dev/null 2>&1) && ! grep -q multigrid "$WORK/ofe.log"; then echo "  off by default : OK"
+else echo "  off by default -> NG" >&2; status=1; fi
+awk '/^analysis/ { print "multigrid = 1"; print "direct = 1" } { print }' "$SRC/parallel_plate.ofe" > "$WORK/mgx.ofe"
+if (cd "$WORK" && "$OFE" -n 2 mgx.ofe > mgx.txt 2>&1); then echo "  multigrid with direct : accepted -> NG" >&2; status=1
+elif grep -q "cannot be combined with direct = 1" "$WORK/mgx.txt"; then echo "  multigrid with direct : rejected -> OK"
+else echo "  multigrid with direct : wrong message -> NG" >&2; status=1; fi
+# 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く)
+for c in "bar_eddy 1" "box_tet 0" "thermal_ac 0"; do
+	set -- $c
+	awk '/^analysis/ { print "multigrid = 1" } { print }' "$SRC/$1.ofe" > "$WORK/mgx.ofe"
+	nw=$( (cd "$WORK" && "$OFE" -n 2 mgx.ofe 2>&1) | grep -c "warning : multigrid has no effect" || true)
+	if [ "$nw" = "$2" ]; then echo "  $1 : $nw no-effect warning(s) : OK"
+	else echo "  $1 : $nw no-effect warning(s), expected $2 -> NG" >&2; status=1; fi
+done
+# MPI : 行列ベクトル積の分散 (1) と行列の分散 (2、階層を作る間だけ全体を集める) でも直列とバイト一致
+# root のコンテナでは mpirun が既定で止まるので許す ([mpi] の節と同じ)
+export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+sed 's/^analysis = /multigrid = 1\nmpisolve = 2\nanalysis = /' "$SRC/coax_tet.ofe" > "$WORK/mgp.ofe"
+if command -v mpirun > /dev/null 2>&1 && (cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null 2>&1); then
+	for c in coax_tet plate2d_ac plate_line_bh thermal_conv; do
+		for k in 1 2; do
+			awk -v k=$k '/^analysis/ { print "multigrid = 1"; print "mpisolve = " k } { print }' "$SRC/$c.ofe" > "$WORK/mgp.ofe"
+			rm -f "$WORK/ofe.out" "$WORK/mgp.out"
+			(cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null 2>&1 && mv ofe.out mgp.out) || true
+			(cd "$WORK" && mpirun -np 2 "$OFE" -n 1 mgp.ofe > /dev/null 2>&1) || true
+			if [ -s "$WORK/mgp.out" ] && cmp -s "$WORK/mgp.out" "$WORK/ofe.out" && grep -q "^multigrid :" "$WORK/ofe.log"; then
+				echo "  mpisolve = $k, np = 2 : $c with multigrid gives a byte-identical ofe.out : OK"
+			else echo "  mpisolve = $k, np = 2 : $c with multigrid differs from the serial run -> NG" >&2; status=1; fi
+		done
+	done
+else
+	echo "  multigrid with MPI : skipped (no mpirun or a build without MPI)"
+fi
+
 
 # Gmsh ASCII 4.1 形式の読み込み。**同じ形状を 2.2 と 4.1 で書いた結果が
 # 完全に一致すること**を恒等式に使う (閉形式は要らないうえ、これ以上厳密な

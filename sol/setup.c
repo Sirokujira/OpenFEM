@@ -735,6 +735,7 @@ int setup(void)
 
 void memfree(void)
 {
+	amg_close();
 	free(Xn); free(Yn); free(Zn);
 	free(Xc); free(Yc); free(Zc);
 	free(Material);
