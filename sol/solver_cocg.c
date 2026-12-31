@@ -229,8 +229,7 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 	// 共役を取らない双一次形式の COCG にそのまま使える
 	const int amg = (amg_use(n) && (amg_setup(K, M, omega, fix, fp_log, label) == 0));
 	if (amg) {
-		amg_apply(rr, zr);
-		amg_apply(ri, zi);
+		amg_apply_c(n, rr, ri, zr, zi);
 		memcpy(pr, zr, n * sizeof(double));
 		memcpy(pi, zi, n * sizeof(double));
 		cdot(rr, ri, zr, zi, n, &rzr, &rzi);
@@ -274,8 +273,7 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 		}
 
 		if (amg) {
-			amg_apply(rr, zr);
-			amg_apply(ri, zi);
+			amg_apply_c(n, rr, ri, zr, zi);
 		}
 		else {
 #ifdef _OPENMP
@@ -330,7 +328,9 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 int solver_cocg_warm(const crs_t *K, const crs_t *M, const double *br, const double *bi,
 	double *xr, double *xi, double wsr, double wsi, const unsigned char *fix, FILE *fp_log, const char *label)
 {
-	double tol = 0.1 * ThermalTol;
+	// マルチグリッドの前処理では、同じ残差でも滑らかな誤差が多めに残って R が揺れるので、もう 1 桁詰める
+	// (既定の許容、10 MHz・940 A で外側が 27 回 -> 38 回に増えていた、実測。内側は数回増えるだけ)
+	double tol = (amg_use(K->n) ? 0.01 : 0.1) * ThermalTol;
 	if (tol < 1e-12) tol = 1e-12;
 	if (tol > Solver.converg) tol = Solver.converg;
 	cocg_unscale((int)K->n, wsr, wsi, xr, xi, fix);
