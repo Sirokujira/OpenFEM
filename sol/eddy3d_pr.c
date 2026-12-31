@@ -140,6 +140,7 @@ static struct {
 	int nax;			// 1 点あたりの ν の数 (1 = 等方性、3 = 軸ごと)
 	int nq;
 	int hex;			// 高次の六面体の格子なら次数 p (A は部分辺の自由度、下の「高次の六面体」)
+	int saidpad;		// 種別の混在 : 詰め物を飛ばした割合をログに出したか
 	int mix;			// 種別の混在した高次の格子なら次数 p (下の「種別の混在」。部分辺・三角形の面・四面体の内部)
 	int dummy;			// 種別の混在 : 要素の自由度を最大の数に揃える詰め物の未知数 (固定、基底は 0)
 	int32_t *hse;		// [nt * nA] 要素の局所の部分辺 -> 全体の部分辺
@@ -816,52 +817,53 @@ static int cmp_i32(const void *a, const void *b)
 // 要素の自由度の組から CRS のパターンを作る (未使用の行にも対角を置く)
 static void pr_crs(crs_t *A)
 {
-	const int n = PR.n, nt = PR.nt;
-	int *cnt = (int *)calloc((size_t)n, sizeof(int));
+	const int n = PR.n, nt = PR.nt, nd = PR.nA + PR.nP;
 	int32_t *dof = (int32_t *)malloc(PR_NDMAX * sizeof(int32_t));
+	int32_t *ed = (int32_t *)malloc((size_t)nt * nd * sizeof(int32_t));
+	// 自由度 -> 要素 (要素の番号の順)
+	int64_t *ptr = (int64_t *)calloc((size_t)n + 2, sizeof(int64_t));
 	for (int e = 0; e < nt; e++) {
-		const int nd = pr_dofs(e, dof);
-		for (int a = 0; a < nd; a++) cnt[dof[a]] += nd;
+		pr_dofs(e, dof);
+		memcpy(&ed[(int64_t)e * nd], dof, (size_t)nd * sizeof(int32_t));
+		for (int a = 0; a < nd; a++) ptr[dof[a] + 2]++;
 	}
-	for (int i = 0; i < n; i++) cnt[i] += 1;
-	int64_t *ptr = (int64_t *)malloc(((size_t)n + 1) * sizeof(int64_t));
-	ptr[0] = 0;
-	for (int i = 0; i < n; i++) ptr[i + 1] = ptr[i] + cnt[i];
-	int32_t *lst = (int32_t *)malloc((size_t)ptr[n] * sizeof(int32_t));
-	memset(cnt, 0, (size_t)n * sizeof(int));
-	for (int i = 0; i < n; i++) lst[ptr[i] + (cnt[i]++)] = i;
+	for (int i = 0; i < n; i++) ptr[i + 2] += ptr[i + 1];
+	int32_t *lst = (int32_t *)malloc((size_t)nt * nd * sizeof(int32_t));
 	for (int e = 0; e < nt; e++) {
-		const int nd = pr_dofs(e, dof);
-		for (int a = 0; a < nd; a++) {
-			for (int b = 0; b < nd; b++) lst[ptr[dof[a]] + (cnt[dof[a]]++)] = dof[b];
-		}
+		for (int a = 0; a < nd; a++) lst[ptr[ed[((int64_t)e * nd) + a] + 1]++] = e;
 	}
+	// 行ごとに重複を除いて集めてから並べる
+	int32_t *mk = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+	for (int i = 0; i < n; i++) mk[i] = -1;
 	A->n = n;
 	A->rowptr = (int64_t *)malloc(((size_t)n + 1) * sizeof(int64_t));
 	A->rowptr[0] = 0;
-	int64_t nnz = 0;
+	int64_t nnz = 0, cap = ((int64_t)n * 32) + n;
+	int32_t *col = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
 	for (int i = 0; i < n; i++) {
-		int32_t *rw = &lst[ptr[i]];
-		const int m = cnt[i];
-		qsort(rw, (size_t)m, sizeof(int32_t), cmp_i32);
-		int u = 0;
-		for (int q = 0; q < m; q++) {
-			if ((q == 0) || (rw[q] != rw[q - 1])) u++;
+		if (nnz + n > cap) {
+			cap = (2 * cap) + n;
+			col = (int32_t *)realloc(col, (size_t)cap * sizeof(int32_t));
 		}
-		nnz += u;
+		int32_t *rw = &col[nnz];
+		int m = 0;
+		rw[m++] = i;
+		mk[i] = i;
+		for (int64_t q = ptr[i]; q < ptr[i + 1]; q++) {
+			if ((q > ptr[i]) && (lst[q] == lst[q - 1])) continue;		// 詰め物の自由度は 1 つの要素に何度も現れる
+			const int32_t *d = &ed[(int64_t)lst[q] * nd];
+			for (int b = 0; b < nd; b++) {
+				if (mk[d[b]] != i) { mk[d[b]] = i; rw[m++] = d[b]; }
+			}
+		}
+		qsort(rw, (size_t)m, sizeof(int32_t), cmp_i32);
+		nnz += m;
 		A->rowptr[i + 1] = nnz;
 	}
 	A->nnz = nnz;
-	A->col = (int32_t *)malloc((size_t)nnz * sizeof(int32_t));
+	A->col = (int32_t *)realloc(col, (size_t)nnz * sizeof(int32_t));
 	A->val = (double *)calloc((size_t)nnz, sizeof(double));
-	for (int i = 0; i < n; i++) {
-		const int32_t *rw = &lst[ptr[i]];
-		int64_t p = A->rowptr[i];
-		for (int q = 0; q < cnt[i]; q++) {
-			if ((q == 0) || (rw[q] != rw[q - 1])) A->col[p++] = rw[q];
-		}
-	}
-	free(cnt); free(ptr); free(lst); free(dof);
+	free(dof); free(ed); free(ptr); free(lst); free(mk);
 }
 
 
@@ -997,47 +999,189 @@ static int pr_number(FILE *fp_log, const char *what)
 }
 
 
+/*
+要素の行列の作業配列。基底は成分ごとの配列に置き直す : 内側のループがベクトル化でき、要素あたりの積和 (高次では全体の時間の 7〜8 割)
+が速くなる。**式も足す順も要素ごとの逐次の計算と同じなので、答えはビット単位で変わらない**
+*/
+typedef struct {
+	double *se, *te, *ce, *pe;			// A-A の回転・質量、A-φ の結合、φ-φ
+	double (*wv)[3], (*wc)[3], (*nc)[3];
+	double *sv, *sc, *sg;				// 成分ごとの W、∇×W、∇N (積分点 PR_NQB 個分の 3 x nA、3 x nA、3 x nP)
+	int na;								// 計算した A の関数の数 (詰め物を除く)
+	int bad;
+} pr_ebuf_t;
+
+// 同時に作る要素の数の上限と、作業配列の合計の上限 (バイト)
+#define PR_NBUF 64
+// まとめて足す積分点の数 (高次では行列がキャッシュに入らないので、行列を 1 回なめる間に何点分か足す)
+#define PR_NQB 8
+#define PR_BUFBYTE (256.0 * 1024 * 1024)
+
+static int pr_ebuf_open(pr_ebuf_t *E)
+{
+	const size_t nA = (size_t)PR.nA, nP = (size_t)PR.nP;
+	const double size = (double)((2 * nA * nA) + (nA * nP) + (nP * nP)) * sizeof(double);
+	int nb = 1;
+#ifdef _OPENMP
+	nb = omp_get_max_threads();
+#endif
+	if (nb > PR_NBUF) nb = PR_NBUF;
+	if (nb > PR.nt) nb = PR.nt;
+	if ((nb * size) > PR_BUFBYTE) nb = (int)(PR_BUFBYTE / size);
+	if (nb < 1) nb = 1;
+	for (int i = 0; i < nb; i++) {
+		E[i].se = (double *)malloc(nA * nA * sizeof(double));
+		E[i].te = (double *)malloc(nA * nA * sizeof(double));
+		E[i].ce = (double *)malloc(nA * nP * sizeof(double));
+		E[i].pe = (double *)malloc(nP * nP * sizeof(double));
+		E[i].wv = (double (*)[3])malloc(PR_NQB * nA * 3 * sizeof(double));
+		E[i].wc = (double (*)[3])malloc(nA * 3 * sizeof(double));
+		E[i].nc = (double (*)[3])malloc(PR_NQB * nA * 3 * sizeof(double));
+		E[i].sv = (double *)malloc(PR_NQB * nA * 3 * sizeof(double));
+		E[i].sc = (double *)malloc(PR_NQB * nA * 3 * sizeof(double));
+		E[i].sg = (double *)malloc(PR_NQB * nP * 3 * sizeof(double));
+		E[i].bad = 0;
+	}
+	// 積分点の表は最初に使うときに作られるので、並列に入る前に種別ごとに 1 度呼んでおく
+	const int first[3] = {0, NTet, NTet + NHex};
+	for (int k = 0; k < 3; k++) {
+		double nv[ELEM_NMAX], g[ELEM_NMAX][3], w;
+		if (first[k] < PR.nt) (void)pr_ip(first[k], 0, nv, g, &w);
+	}
+	return nb;
+}
+
+static void pr_ebuf_close(pr_ebuf_t *E, int nb)
+{
+	for (int i = 0; i < nb; i++) {
+		free(E[i].se); free(E[i].te); free(E[i].ce); free(E[i].pe);
+		free(E[i].wv); free(E[i].wc); free(E[i].nc);
+		free(E[i].sv); free(E[i].sc); free(E[i].sg);
+	}
+}
+
+
+// 行列の 1 行分 : r[l] += f (a・b_l) (l0 <= l < l1)。b は成分ごとに n 個ずつ
+static void pr_row_add(double *r, double f, const double a[3], const double *b, int n, int l0, int l1)
+{
+	const double a0 = a[0], a1 = a[1], a2 = a[2];
+	const double *b0 = b, *b1 = b + n, *b2 = b1 + n;
+	for (int l = l0; l < l1; l++) r[l] += f * ((a0 * b0[l]) + (a1 * b1[l]) + (a2 * b2[l]));
+}
+
+
+// 要素の自由度の全体番号と、詰め物 (種別の混在で最大の数に揃える分、基底は 0) を除いた A と φ の数
+static void pr_real_dofs(int e, int32_t dof[PR_NDMAX], int *na, int *np)
+{
+	pr_dofs(e, dof);
+	*na = PR.nA;
+	*np = PR.nP;
+	if (!PR.mix) return;
+	while ((*na > 0) && (dof[*na - 1] == PR.dummy)) (*na)--;
+	while ((*np > 0) && (dof[PR.nA + *np - 1] == PR.dummy)) (*np)--;
+}
+
+
+// 行 row の列 -> 格納位置 (rowptr からの相対)。その行に無い列には前の行の値が残るので、必ずある列だけを引くこと。
+// 戻り値 0 = 空の行 (行列を分散したとき (mpisolve = 2) の他の rank の行)
+static int pr_row_map(const crs_t *A, int32_t row, int32_t *map)
+{
+	const int64_t p0 = A->rowptr[row], p1 = A->rowptr[row + 1];
+	for (int64_t p = p0; p < p1; p++) map[A->col[p]] = (int32_t)(p - p0);
+	return (p1 > p0);
+}
+
+
 // 要素の行列 (A-A の回転 se・質量 te、A-φ の結合 ce、φ-φ の pe)。sig は要素の σ
 // nuq が NULL でなければ積分点 q の ν を等方性の nuq[q] にする (B-H の実効磁気抵抗率法)
-static int pr_element(int e, const double nu0[6], const double *nuq, double sig, double *se, double *te, double *ce,
-	double *pe, double (*wv)[3], double (*wc)[3], double (*nc)[3])
+static int pr_element(int e, const double nu0[6], const double *nuq, double sig, pr_ebuf_t *E)
 {
 	const int nA = PR.nA, nP = PR.nP;
+	double *se = E->se, *te = E->te, *ce = E->ce, *pe = E->pe;
 	memset(se, 0, (size_t)nA * nA * sizeof(double));
 	memset(te, 0, (size_t)nA * nA * sizeof(double));
 	memset(ce, 0, (size_t)nA * nP * sizeof(double));
 	memset(pe, 0, (size_t)nP * nP * sizeof(double));
+	int32_t dof[PR_NDMAX];
+	int ma, mp;
+	pr_real_dofs(e, dof, &ma, &mp);
+	E->na = ma;
 	const int nq = elem3d_nip(e);
-	for (int q = 0; q < nq; q++) {
-		double nv[ELEM_NMAX], g[ELEM_NMAX][3], w;
-		if (pr_ip(e, q, nv, g, &w)) return 1;
-		pr_basis_core(e, nv, g, wv, wc);
-		double nu[6];
-		for (int c = 0; c < 6; c++) nu[c] = nu0[c];
-		if (nuq != NULL) {
-			bh_eff_nu6(PR.nax, &nuq[q * PR.nax], nu);
-		}
-		for (int k = 0; k < nA; k++) nu_mul(nu, wc[k], nc[k]);
-		for (int k = 0; k < nA; k++) {
-			for (int l = k; l < nA; l++) {
-				se[(k * nA) + l] += w * dot3(nc[k], wc[l]);
-				te[(k * nA) + l] += w * sig * dot3(wv[k], wv[l]);
+	for (int q0 = 0; q0 < nq; q0 += PR_NQB) {
+		const int nb = ((q0 + PR_NQB < nq) ? PR_NQB : (nq - q0));
+		double wq[PR_NQB];
+		for (int q = 0; q < nb; q++) {
+			double nv[ELEM_NMAX], g[ELEM_NMAX][3];
+			double (*wv)[3] = &E->wv[q * nA], (*nc)[3] = &E->nc[q * nA];
+			double *sv = &E->sv[q * 3 * nA], *sc = &E->sc[q * 3 * nA], *sg = &E->sg[q * 3 * nP];
+			if (pr_ip(e, q0 + q, nv, g, &wq[q])) return 1;
+			pr_basis_core(e, nv, g, wv, E->wc);
+			double nu[6];
+			for (int c = 0; c < 6; c++) nu[c] = nu0[c];
+			if (nuq != NULL) {
+				bh_eff_nu6(PR.nax, &nuq[(q0 + q) * PR.nax], nu);
 			}
-			for (int a = 0; a < nP; a++) ce[(k * nP) + a] += w * sig * dot3(wv[k], g[a]);
+			for (int k = 0; k < ma; k++) {
+				nu_mul(nu, E->wc[k], nc[k]);
+				for (int c = 0; c < 3; c++) {
+					sv[(c * nA) + k] = wv[k][c];
+					sc[(c * nA) + k] = E->wc[k][c];
+				}
+			}
+			for (int a = 0; a < mp; a++) {
+				for (int c = 0; c < 3; c++) sg[(c * nP) + a] = g[a][c];
+			}
 		}
-		for (int a = 0; a < nP; a++) {
-			for (int b = a; b < nP; b++) pe[(a * nP) + b] += w * sig * dot3(g[a], g[b]);
+		for (int k = 0; k < ma; k++) {
+			for (int q = 0; q < nb; q++) {
+				pr_row_add(&se[(size_t)k * nA], wq[q], E->nc[(q * nA) + k], &E->sc[q * 3 * nA], nA, k, ma);
+			}
+			if (sig == 0) continue;
+			for (int q = 0; q < nb; q++) {
+				const double *v = E->wv[(q * nA) + k];
+				pr_row_add(&te[(size_t)k * nA], wq[q] * sig, v, &E->sv[q * 3 * nA], nA, k, ma);
+				pr_row_add(&ce[(size_t)k * nP], wq[q] * sig, v, &E->sg[q * 3 * nP], nP, 0, mp);
+			}
+		}
+		if (sig == 0) continue;
+		for (int a = 0; a < mp; a++) {
+			for (int q = 0; q < nb; q++) {
+				const double *sg = &E->sg[q * 3 * nP];
+				const double ga[3] = {sg[a], sg[nP + a], sg[(2 * nP) + a]};
+				pr_row_add(&pe[(size_t)a * nP], wq[q] * sig, ga, sg, nP, a, mp);
+			}
 		}
 	}
-	for (int k = 0; k < nA; k++) {
+	for (int k = 0; k < ma; k++) {
 		for (int l = 0; l < k; l++) {
 			se[(k * nA) + l] = se[(l * nA) + k];
 			te[(k * nA) + l] = te[(l * nA) + k];
 		}
 	}
-	for (int a = 0; a < nP; a++) {
+	for (int a = 0; a < mp; a++) {
 		for (int b = 0; b < a; b++) pe[(a * nP) + b] = pe[(b * nP) + a];
 	}
+	return 0;
+}
+
+
+// 要素 e0 から nb 個の行列を並列に作る (行列への足し込みは呼び出し側が要素の順に行うので、答えはスレッド数に依らない)。
+// sigelem が NULL なら材料の σ、usenu = 1 なら B-H の材料に積分点ごとの ν を使う。戻り値 1 = つぶれた要素がある
+static int pr_elements(int e0, int nb, const double *sigelem, int usenu, pr_ebuf_t *E)
+{
+	int i;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if (nb > 1)
+#endif
+	for (i = 0; i < nb; i++) {
+		const int e = e0 + i, m = elem3d_mat(e);
+		double nu[6];
+		material_coef_pub(m, 3, nu);
+		const double sig = ((sigelem != NULL) ? sigelem[e] : Material[m].sigma);		// 熱連成なら σ(T)
+		const double *nuq = ((usenu && (PR.nuq != NULL) && (Material[m].nbh[0] > 0)) ? &PR.nuq[(int64_t)e * PR.nq * PR.nax] : NULL);
+		E[i].bad = pr_element(e, nu, nuq, sig, &E[i]);
+	}
+	for (i = 0; i < nb; i++) if (E[i].bad) return 1;
 	return 0;
 }
 
@@ -2389,50 +2533,49 @@ static int pr_assemble(FILE *fp_log, const double *sigelem)
 	const double omega = PR.omega;
 	crs_zero(&PR.Kr);
 	crs_zero(&PR.Ki);
-	double *se = (double *)malloc((size_t)nA * nA * sizeof(double));
-	double *te = (double *)malloc((size_t)nA * nA * sizeof(double));
-	double *ce = (double *)malloc((size_t)nA * nP * sizeof(double));
-	double *pe = (double *)malloc((size_t)nP * nP * sizeof(double));
-	double (*wv)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
-	double (*wc)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
-	double (*nc)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
+	pr_ebuf_t E[PR_NBUF];
+	const int nbuf = pr_ebuf_open(E);
+	int32_t *map = (int32_t *)calloc((size_t)PR.n, sizeof(int32_t));
 	int32_t *dof = (int32_t *)malloc(PR_NDMAX * sizeof(int32_t));
 	int bad = 0;
+	double nent = 0;
 	for (int e = 0; (e < nt) && !bad; e++) {
-		const int m = elem3d_mat(e);
-		double nu[6];
-		material_coef_pub(m, 3, nu);
-		const double sig = ((sigelem != NULL) ? sigelem[e] : Material[m].sigma);		// 熱連成なら σ(T)
-		pr_dofs(e, dof);
-		const double *nuq = (((PR.nuq != NULL) && (Material[m].nbh[0] > 0)) ? &PR.nuq[(int64_t)e * PR.nq * PR.nax] : NULL);
-		if (pr_element(e, nu, nuq, sig, se, te, ce, pe, wv, wc, nc)) { bad = 1; break; }
-		for (int k = 0; k < nA; k++) {
-			for (int l = 0; l < nA; l++) {
-				// 行列を分散したとき (mpisolve = 2) は他の rank の行が空で -1 になるので飛ばす
-				const int64_t p = pr_find(&PR.Kr, dof[k], dof[l]);
-				if (p < 0) continue;
-				PR.Kr.val[p] += se[(k * nA) + l];
-				PR.Ki.val[p] += omega * te[(k * nA) + l];
-			}
-			for (int a = 0; a < nP; a++) {
-				const double v = ce[(k * nP) + a];
-				const int64_t p1 = pr_find(&PR.Kr, dof[k], dof[nA + a]);
-				const int64_t p2 = pr_find(&PR.Kr, dof[nA + a], dof[k]);
-				if (p1 >= 0) PR.Kr.val[p1] += v;
-				if (p2 >= 0) PR.Kr.val[p2] += v;
-			}
+		if ((e % nbuf) == 0) {
+			bad = pr_elements(e, ((e + nbuf < nt) ? nbuf : (nt - e)), sigelem, 1, E);
+			if (bad) break;
 		}
-		for (int a = 0; a < nP; a++) {
-			for (int b = 0; b < nP; b++) {
-				const int64_t p = pr_find(&PR.Ki, dof[nA + a], dof[nA + b]);
-				if (p >= 0) PR.Ki.val[p] -= pe[(a * nP) + b] / omega;
+		nent += (double)E[e % nbuf].na * E[e % nbuf].na;
+		const double *se = E[e % nbuf].se, *te = E[e % nbuf].te, *ce = E[e % nbuf].ce, *pe = E[e % nbuf].pe;
+		int ma, mp;
+		pr_real_dofs(e, dof, &ma, &mp);
+		// 行列を分散したとき (mpisolve = 2) は他の rank の行が空なので飛ばす
+		for (int k = 0; k < ma; k++) {
+			if (!pr_row_map(&PR.Kr, dof[k], map)) continue;
+			double *vr = &PR.Kr.val[PR.Kr.rowptr[dof[k]]], *vi = &PR.Ki.val[PR.Ki.rowptr[dof[k]]];
+			for (int l = 0; l < ma; l++) {
+				vr[map[dof[l]]] += se[(k * nA) + l];
+				vi[map[dof[l]]] += omega * te[(k * nA) + l];
 			}
+			for (int a = 0; a < mp; a++) vr[map[dof[nA + a]]] += ce[(k * nP) + a];
+		}
+		for (int a = 0; a < mp; a++) {
+			if (!pr_row_map(&PR.Kr, dof[nA + a], map)) continue;
+			double *vr = &PR.Kr.val[PR.Kr.rowptr[dof[nA + a]]], *vi = &PR.Ki.val[PR.Ki.rowptr[dof[nA + a]]];
+			for (int k = 0; k < ma; k++) vr[map[dof[k]]] += ce[(k * nP) + a];
+			for (int b = 0; b < mp; b++) vi[map[dof[nA + b]]] -= pe[(a * nP) + b] / omega;
 		}
 	}
-	free(se); free(te); free(ce); free(pe); free(wv); free(wc); free(nc); free(dof);
+	free(map);
+	pr_ebuf_close(E, nbuf);
+	free(dof);
 	if (bad) {
 		fprintf(fp_log, "*** the high-order A-phi solver : a degenerate element\n");
 		return 1;
+	}
+	// 種別の混在 : 詰め物を飛ばせているか (飛ばし忘れても答えは同じで遅いだけなので、検証がこの割合を見る)
+	if (PR.mix && !PR.saidpad) {
+		fprintf(fp_log, "  element matrices : %.1f %% of the padded size computed\n", 100 * nent / ((double)nt * nA * nA));
+		PR.saidpad = 1;
 	}
 	return 0;
 }
@@ -2946,53 +3089,52 @@ static int pr_assemble_tr(FILE *fp_log, double dt, int skipnl)
 	const int nt = PR.nt, nA = PR.nA, nP = PR.nP;
 	crs_zero(&PR.Kr);
 	crs_zero(&PR.Ki);
-	double *se = (double *)malloc((size_t)nA * nA * sizeof(double));
-	double *te = (double *)malloc((size_t)nA * nA * sizeof(double));
-	double *ce = (double *)malloc((size_t)nA * nP * sizeof(double));
-	double *pe = (double *)malloc((size_t)nP * nP * sizeof(double));
-	double (*wv)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
-	double (*wc)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
-	double (*nc)[3] = (double (*)[3])malloc((size_t)nA * 3 * sizeof(double));
+	pr_ebuf_t E[PR_NBUF];
+	const int nbuf = pr_ebuf_open(E);
+	int32_t *map = (int32_t *)calloc((size_t)PR.n, sizeof(int32_t));
 	int32_t *dof = (int32_t *)malloc(PR_NDMAX * sizeof(int32_t));
 	int bad = 0;
 	for (int e = 0; (e < nt) && !bad; e++) {
 		const int m = elem3d_mat(e);
-		double nu[6];
-		material_coef_pub(m, 3, nu);
-		pr_dofs(e, dof);
-		if (pr_element(e, nu, NULL, Material[m].sigma, se, te, ce, pe, wv, wc, nc)) { bad = 1; break; }
-		for (int k = 0; k < nA; k++) {
-			for (int l = 0; l < nA; l++) {
-				const int64_t p = pr_find(&PR.Kr, dof[k], dof[l]);
-				if (p < 0) continue;		// 分散した行列 (mpisolve = 2) の他の rank の行
+		if ((e % nbuf) == 0) {
+			bad = pr_elements(e, ((e + nbuf < nt) ? nbuf : (nt - e)), NULL, 0, E);
+			if (bad) break;
+		}
+		const double *se = E[e % nbuf].se, *te = E[e % nbuf].te, *ce = E[e % nbuf].ce, *pe = E[e % nbuf].pe;
+		int ma, mp;
+		pr_real_dofs(e, dof, &ma, &mp);
+		const int skip = (skipnl && pr_nonlin(m));
+		for (int k = 0; k < ma; k++) {
+			if (!pr_row_map(&PR.Kr, dof[k], map)) continue;		// 分散した行列 (mpisolve = 2) の他の rank の行
+			double *vr = &PR.Kr.val[PR.Kr.rowptr[dof[k]]], *vi = &PR.Ki.val[PR.Ki.rowptr[dof[k]]];
+			for (int l = 0; l < ma; l++) {
 				const double t = te[(k * nA) + l] / dt;
-				PR.Kr.val[p] += ((skipnl && pr_nonlin(m)) ? 0 : se[(k * nA) + l]) + t;
-				PR.Ki.val[p] += t;
+				vr[map[dof[l]]] += (skip ? 0 : se[(k * nA) + l]) + t;
+				vi[map[dof[l]]] += t;
 			}
-			for (int a = 0; a < nP; a++) {
+			for (int a = 0; a < mp; a++) {
 				const double v = ce[(k * nP) + a] / dt;
-				const int64_t p1 = pr_find(&PR.Kr, dof[k], dof[nA + a]);
-				const int64_t p2 = pr_find(&PR.Kr, dof[nA + a], dof[k]);
-				if (p1 >= 0) {
-					PR.Kr.val[p1] += v;
-					PR.Ki.val[p1] += v;
-				}
-				if (p2 >= 0) {
-					PR.Kr.val[p2] += v;
-					PR.Ki.val[p2] += v;
-				}
+				vr[map[dof[nA + a]]] += v;
+				vi[map[dof[nA + a]]] += v;
 			}
 		}
-		for (int a = 0; a < nP; a++) {
-			for (int b = 0; b < nP; b++) {
-				const int64_t p = pr_find(&PR.Kr, dof[nA + a], dof[nA + b]);
-				if (p < 0) continue;
-				PR.Kr.val[p] += pe[(a * nP) + b] / dt;
-				PR.Ki.val[p] += pe[(a * nP) + b] / dt;
+		for (int a = 0; a < mp; a++) {
+			if (!pr_row_map(&PR.Kr, dof[nA + a], map)) continue;
+			double *vr = &PR.Kr.val[PR.Kr.rowptr[dof[nA + a]]], *vi = &PR.Ki.val[PR.Ki.rowptr[dof[nA + a]]];
+			for (int k = 0; k < ma; k++) {
+				const double v = ce[(k * nP) + a] / dt;
+				vr[map[dof[k]]] += v;
+				vi[map[dof[k]]] += v;
+			}
+			for (int b = 0; b < mp; b++) {
+				vr[map[dof[nA + b]]] += pe[(a * nP) + b] / dt;
+				vi[map[dof[nA + b]]] += pe[(a * nP) + b] / dt;
 			}
 		}
 	}
-	free(se); free(te); free(ce); free(pe); free(wv); free(wc); free(nc); free(dof);
+	free(map);
+	pr_ebuf_close(E, nbuf);
+	free(dof);
 	if (bad) {
 		fprintf(fp_log, "*** the high-order A-phi solver : a degenerate element\n");
 		return 1;

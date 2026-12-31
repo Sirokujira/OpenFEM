@@ -125,7 +125,7 @@ int solver_cocg_from(const crs_t *K, const crs_t *M, double omega,
 {
 	const int n = (int)K->n;
 
-	// direct = 1 のときは直接解法 (スカイライン LDL^T) に回す。
+	// direct = 1 のときは直接解法 (LDL^T) に回す。
 	// 反復回数の代わりに 0 を返す (実対称系の solver_cg と同じ約束)
 	if (Direct) {
 		return ((solver_direct_c(K, M, omega, br, bi, xr, xi, fix, fp_log, label) == 0)

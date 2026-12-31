@@ -988,7 +988,7 @@ int input_data(FILE *fp)
 			}
 		}
 		else if (!strcmp(strkey, "direct")) {
-			// direct = 0|1  : 直接解法 (RCM + スカイライン Cholesky) を使う
+			// direct = 0|1  : 直接解法 (sparse_ldl.c) を使う
 			Direct = (to_i(token[2]) != 0);
 		}
 		else if (!strcmp(strkey, "bertotti")) {
