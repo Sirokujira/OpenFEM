@@ -834,7 +834,7 @@ case "$res" in OK*) ;; *) status=1 ;; esac
 #   (a) 2 次の四面体 (粗い棒と細かい棒)  (b) 種別ごと (四面体・六面体・角柱・混在) の写像
 #   (c) 空気層 (勾配の自由度の行が 0)  (d) 1 Hz (ブロックの勾配の方向がほぼ特異。対角を重くし忘れると収束しない)
 #   (e) 過渡解析・交流の発熱・1 次の六面体の J-A の経路  (f) 6 次 (対角の前処理では収束しない) が厳密解の R に合うこと
-mg_bar() {	# mg_bar <格子> <周波数> <上限> <階層の数>
+mg_bar() {	# mg_bar <格子> <周波数> <上限> <階層の数> <列番号 1 個あたりの値の数の下限>
 	cp "$SRC/$1.msh" "$WORK/"
 	b=bar_eddy; case "$1" in bar_air*) b=bar_air;; esac
 	sed "s/^mesh = .*/mesh = $1.msh/; s/^frequency = .*/frequency = $2/; s/^solver = .*/solver = 100000 20000 1e-10/" "$SRC/$b.ofe" > "$WORK/mgb.ofe"
@@ -844,19 +844,24 @@ mg_bar() {	# mg_bar <格子> <周波数> <上限> <階層の数>
 	res=$(awk '/vertex map defect/ { d = $NF; n++ } END { printf "%s (%s)", ((n > 0) && (d + 0 <= 1e-11)) ? "OK" : "NG", d }' "$WORK/ofe.log" 2> /dev/null || true)
 	echo "    vertex map, gradients of quadratics are in the gauge null space : ${res:-NG (no log)}"
 	case "$res" in OK*) ;; *) status=1 ;; esac
+	# ブロックの行は列番号を 1 組だけ持つ (細かい段の積の速さの元。壊れても答えも回数も同じで遅いだけ。整数の比なので OS に依らない)
+	res=$(sed -n 's/.*smoothing blocks (\([0-9.]*\) values per column index).*/\1/p' "$WORK/ofe.log" 2> /dev/null |
+		awk -v m="$5" '{ v = $1; n++ } END { printf "%s (%s, at least %s)", ((n > 0) && (v + 0 >= m)) ? "OK" : "NG", v, m }' || true)
+	echo "    stored values per column index : ${res:-NG (no log)}"
+	case "$res" in OK*) ;; *) status=1 ;; esac
 }
-mg_bar bar_tet2c 1e5 59 1
-mg_bar bar_tet2 1e5 80 1
-mg_bar bar_ho3 1e5 62 1
-mg_bar bar_hex3 1e5 30 1
-mg_bar bar_prismx3 1e5 54 1
-mg_bar bar_mix_tri3 1e5 64 1
-mg_bar bar_hex5c 1e5 42 1
-mg_bar bar_air_yw_p2 1e5 64 1
-mg_bar bar_air_ho3c 1e5 69 1
-mg_bar bar_ho3 1 59 1
-mg_bar bar_prismx3 1 48 1
-mg_bar bar_hex3 1e8 29 1
+mg_bar bar_tet2c 1e5 59 1 1.5
+mg_bar bar_tet2 1e5 80 1 1.5
+mg_bar bar_ho3 1e5 62 1 2.8
+mg_bar bar_hex3 1e5 30 1 14.7
+mg_bar bar_prismx3 1e5 54 1 4.6
+mg_bar bar_mix_tri3 1e5 64 1 4.4
+mg_bar bar_hex5c 1e5 42 1 79.6
+mg_bar bar_air_yw_p2 1e5 64 1 1.4
+mg_bar bar_air_ho3c 1e5 69 1 3.1
+mg_bar bar_ho3 1 59 1 2.8
+mg_bar bar_prismx3 1 48 1 4.6
+mg_bar bar_hex3 1e8 29 1 14.7
 for m in bar_tet2c bar_hex3; do
 	sed "s/^mesh = .*/mesh = $m.msh/" "$WORK/mga4.ofe" > "$WORK/mga7.ofe"
 	mg_check "$m (A, high order, transient)" "$WORK/mga7.ofe" 40 1 ofe_transient.csv
@@ -884,6 +889,11 @@ for k in 1 4; do
 done
 if [ -s "$WORK/mgt1.txt" ] && cmp -s "$WORK/mgt1.txt" "$WORK/mgt4.txt"; then echo "  bar_ho3 : 1 and 4 threads take the same number of iterations : OK"
 else echo "  bar_ho3 : 1 and 4 threads take different numbers of iterations -> NG" >&2; status=1; fi
+# 2 次の四面体の要素の行列は並列に作って直列に足すので、直接解法なら ofe.out は 1 / 4 スレッドでバイト一致
+sed 's/^mesh = .*/mesh = bar_tet2c.msh/; s/^analysis/gauge = 1\ndirect = 1\nanalysis/' "$SRC/bar_eddy.ofe" > "$WORK/mgp.ofe"
+if (cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null && cp ofe.out mgp1.out && "$OFE" -n 4 mgp.ofe > /dev/null) && cmp -s "$WORK/ofe.out" "$WORK/mgp1.out"; then
+	echo "  bar_tet2c (order 2, direct) : 1 and 4 threads give a byte-identical ofe.out : OK"
+else echo "  bar_tet2c (order 2, direct) : 1 and 4 threads give different ofe.out -> NG" >&2; status=1; fi
 # 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く。1 次の E は Hiptmair の節点の補助系で効く)
 sed 's/^mesh = .*/mesh = bar_tet2c.msh/; s/^analysis = A/analysis = E/; /^frequency/d; /^solver/d' "$SRC/bar_eddy.ofe" > "$WORK/mg_e2.ofe"
 for c in "bar_eddy 0" "bar_eddy 1 gauge" "bar_tet2 0" "nodal_test_p1 1" "edge_test 0" "mg_e2 1" "box_tet 0" "thermal_ac 0"; do

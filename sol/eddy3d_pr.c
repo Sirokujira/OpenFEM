@@ -1018,6 +1018,16 @@ typedef struct {
 #define PR_NQB 8
 #define PR_BUFBYTE (256.0 * 1024 * 1024)
 
+// 積分点の表は最初に使うときに作られるので、並列に入る前に種別ごとに 1 度呼んでおく
+static void pr_ip_tables(void)
+{
+	const int first[3] = {0, NTet, NTet + NHex};
+	for (int k = 0; k < 3; k++) {
+		double nv[ELEM_NMAX], g[ELEM_NMAX][3], w;
+		if (first[k] < PR.nt) (void)pr_ip(first[k], 0, nv, g, &w);
+	}
+}
+
 static int pr_ebuf_open(pr_ebuf_t *E)
 {
 	const size_t nA = (size_t)PR.nA, nP = (size_t)PR.nP;
@@ -1043,12 +1053,7 @@ static int pr_ebuf_open(pr_ebuf_t *E)
 		E[i].sg = (double *)malloc(PR_NQB * nP * 3 * sizeof(double));
 		E[i].bad = 0;
 	}
-	// 積分点の表は最初に使うときに作られるので、並列に入る前に種別ごとに 1 度呼んでおく
-	const int first[3] = {0, NTet, NTet + NHex};
-	for (int k = 0; k < 3; k++) {
-		double nv[ELEM_NMAX], g[ELEM_NMAX][3], w;
-		if (first[k] < PR.nt) (void)pr_ip(first[k], 0, nv, g, &w);
-	}
+	pr_ip_tables();
 	return nb;
 }
 
@@ -2561,6 +2566,28 @@ static int pr_vertex_fun(int e, int a, double v[8], int vn[8])
 }
 
 
+// y[j] += s Σ_{k < n} A[k][i] A[k][j] (j >= i)。A は 1 行 ma 個
+static void pr_hx_rows(int ma, int i, int n, const double *A, double s, double *y)
+{
+	int k = 0;
+	for (; (k + 3) < n; k += 4) {
+		const double *a0 = &A[(size_t)k * ma], *a1 = a0 + ma, *a2 = a1 + ma, *a3 = a2 + ma;
+		const double c0 = s * a0[i], c1 = s * a1[i], c2 = s * a2[i], c3 = s * a3[i];
+		for (int j = i; j < ma; j++) y[j] = y[j] + (c0 * a0[j]) + (c1 * a1[j]) + (c2 * a2[j]) + (c3 * a3[j]);
+	}
+	for (; k < n; k++) {
+		const double *a0 = &A[(size_t)k * ma], c0 = s * a0[i];
+		for (int j = i; j < ma; j++) y[j] += c0 * a0[j];
+	}
+}
+
+// M += GᵀG の上三角 (G は n 行)
+static void pr_hx_syrk(int ma, int n, const double *G, double *M)
+{
+	for (int i = 0; i < ma; i++) pr_hx_rows(ma, i, n, G, 1, &M[(size_t)i * ma]);
+}
+
+
 /*
 マルチグリッドの前処理 (amg.c) の写像 : 頂点の 1 次の関数 x e_d を A の基底で表した係数。2 次以上の空間には厳密に入るので、要素ごとの
 L2 射影 (質量行列を解く) で係数がそのまま出る。基底の種類に依らず、隣の要素とも一致する。曲がった要素と 1 次の六面体・角柱では近似で、
@@ -2582,6 +2609,7 @@ static void pr_hx(double omega)
 		for (int i = 0; i < ma; i++) if (own[dof0[i]] < 0) own[dof0[i]] = k;
 	}
 	free(dof0);
+	pr_ip_tables();
 	int e;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4)
@@ -2604,7 +2632,10 @@ static void pr_hx(double omega)
 		double (*wv)[3] = (double (*)[3])malloc(PR_NAMAX * 3 * sizeof(double));
 		double (*wc)[3] = (double (*)[3])malloc(PR_NAMAX * 3 * sizeof(double));
 		for (int a = 0; a < nen; a++) nvt = pr_vertex_fun(e, a, &v1[a * 8], vn);
-		const int nq = elem3d_nip(e);
+		// 質量行列は上三角を行ごとに、積分点 8 個 (3 成分で 24 本) ずつ足す (列の向きに SIMD が効く)
+		const int nq = elem3d_nip(e), NG = 24;
+		double *G = (double *)calloc((size_t)ma * NG, sizeof(double));
+		int ng = 0;
 		for (int q = 0; q < nq; q++) {
 			double w, l[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 			if (pr_ip(e, q, nv, g, &w)) continue;		// 潰れた要素は組み立てが弾く
@@ -2614,40 +2645,44 @@ static void pr_hx(double omega)
 			}
 			for (int i = 0; i < ma; i++) {
 				const double *wi = wv[i];
-				double *mi = &M[(size_t)i * ma], *bi = &B[(size_t)i * NB];
-				for (int j = 0; j <= i; j++) mi[j] += w * dot3(wi, wv[j]);
+				double *bi = &B[(size_t)i * NB];
+				for (int d = 0; d < 3; d++) G[((size_t)(ng + d) * ma) + i] = sqrt(w) * wi[d];
 				for (int c = 0; c < nvt; c++) {
 					for (int d = 0; d < 3; d++) bi[(3 * c) + d] += w * l[c] * wi[d];
 				}
 			}
+			ng += 3;
+			if (ng == NG) {
+				pr_hx_syrk(ma, ng, G, M);
+				ng = 0;
+			}
 		}
-		// Cholesky
+		pr_hx_syrk(ma, ng, G, M);
+		free(G);
+		// Cholesky (M = UᵀU、行 i に上の行を 4 本ずつ引く)
 		for (int i = 0; i < ma; i++) {
 			double *mi = &M[(size_t)i * ma], *bi = &B[(size_t)i * NB];
-			for (int j = 0; j <= i; j++) {
-				const double *mj = &M[(size_t)j * ma];
-				double s = mi[j];
-				for (int k = 0; k < j; k++) s -= mi[k] * mj[k];
-				if (j < i) mi[j] = s / mj[j];
-				else mi[i] = ((s > 0) ? sqrt(s) : 1);
-			}
+			pr_hx_rows(ma, i, i, M, -1, mi);
+			const double d = ((mi[i] > 0) ? sqrt(mi[i]) : 1);
+			mi[i] = d;
+			for (int j = i + 1; j < ma; j++) mi[j] /= d;
 			for (int k = 0; k < i; k++) {
-				const double *bk = &B[(size_t)k * NB];
-				for (int c = 0; c < NB; c++) bi[c] -= mi[k] * bk[c];
+				const double *bk = &B[(size_t)k * NB], u = M[((size_t)k * ma) + i];
+				for (int c = 0; c < NB; c++) bi[c] -= u * bk[c];
 			}
-			for (int c = 0; c < NB; c++) bi[c] /= mi[i];
+			for (int c = 0; c < NB; c++) bi[c] /= d;
 		}
 		double big = 0;
 		for (int i = ma - 1; i >= 0; i--) {
 			const double *mi = &M[(size_t)i * ma];
 			double *bi = &B[(size_t)i * NB];
+			for (int k = i + 1; k < ma; k++) {
+				const double *bk = &B[(size_t)k * NB], u = mi[k];
+				for (int c = 0; c < NB; c++) bi[c] -= u * bk[c];
+			}
 			for (int c = 0; c < NB; c++) {
 				bi[c] /= mi[i];
 				if (fabs(bi[c]) > big) big = fabs(bi[c]);
-			}
-			for (int k = 0; k < i; k++) {
-				double *bk = &B[(size_t)k * NB];
-				for (int c = 0; c < NB; c++) bk[c] -= mi[k] * bi[c];
 			}
 		}
 		for (int i = 0; i < ma; i++) {
