@@ -148,6 +148,7 @@ static struct {
 	int32_t *hsa, *hsb;	// [ne] 部分辺の両端の節点 (a < b)
 	int prism;			// 高次の角柱の格子なら次数 p (下の「高次の角柱」)
 	int nz;				// 角柱 : ζ 方向の部分辺の数 (未知数の並びは [部分辺 | 層の辺 x NtE | 層の面 x NtF | φ])
+	int hx;				// 前処理の写像を amg.c に登録した
 	int32_t *pe, *pf;	// [nt * 3(p+1)] / [nt * (p+1)] 要素の層の辺 / 層の面 -> 全体の番号
 } PR;
 
@@ -2526,9 +2527,166 @@ static int pr_open(FILE *fp_log)
 }
 
 
+// 要素の頂点の 1 次の関数 (四面体の λ、六面体の 3 重線形、角柱の λ x ζ) の、局所節点 a での値 v と、頂点の局所節点 vn。
+// 戻り値は頂点の数
+static int pr_vertex_fun(int e, int a, double v[8], int vn[8])
+{
+	const int kind = elem3d_kind(e), p = PR.r;
+	if (kind == MESHELEM_TET) {
+		const int *ix = tet_ho_index(a);
+		for (int c = 0; c < 4; c++) {
+			v[c] = (double)ix[c] / p;
+			vn[c] = c;
+		}
+		return 4;
+	}
+	if (kind == MESHELEM_HEX) {
+		for (int c = 0; c < 8; c++) {
+			const int b[3] = {c & 1, (c >> 1) & 1, c >> 2};
+			v[c] = 1;
+			for (int d = 0; d < 3; d++) {
+				const double t = (double)HXI[a][d] / p;
+				v[c] *= (b[d] ? t : (1 - t));
+			}
+			vn[c] = HXinv[p * (b[0] + ((p + 1) * (b[1] + ((p + 1) * b[2]))))];
+		}
+		return 8;
+	}
+	for (int c = 0; c < 6; c++) {
+		const double z = (double)PXA[a][3] / p;
+		v[c] = (double)PXA[a][c % 3] / p * ((c < 3) ? (1 - z) : z);
+		vn[c] = PXinv[pr_px_vert(c % 3) + ((c < 3) ? 0 : (PXnt * p))];
+	}
+	return 6;
+}
+
+
+/*
+マルチグリッドの前処理 (amg.c) の写像 : 頂点の 1 次の関数 x e_d を A の基底で表した係数。2 次以上の空間には厳密に入るので、要素ごとの
+L2 射影 (質量行列を解く) で係数がそのまま出る。基底の種類に依らず、隣の要素とも一致する。曲がった要素と 1 次の六面体・角柱では近似で、
+隣と少し食い違うので、番号の小さい要素の値を使う (前処理なので答えには効かない)
+*/
+static void pr_hx(double omega)
+{
+	if (!Multigrid || Direct || GaugeTree || PR.hx) return;
+	const int na = PR.oV, nt = PR.nt, NB = 24;
+	int32_t *own = (int32_t *)malloc(((size_t)na + 1) * sizeof(int32_t));
+	int32_t *ci = (int32_t *)malloc(((size_t)na + 1) * 8 * sizeof(int32_t));
+	double *h = (double *)malloc(((size_t)na + 1) * (size_t)NB * sizeof(double));
+	int *cnt = (int *)calloc((size_t)na + 1, sizeof(int));
+	int32_t *dof0 = (int32_t *)malloc(PR_NDMAX * sizeof(int32_t));
+	for (int i = 0; i < na; i++) own[i] = -1;
+	for (int k = 0; k < nt; k++) {
+		int ma, mp;
+		pr_real_dofs(k, dof0, &ma, &mp);
+		for (int i = 0; i < ma; i++) if (own[dof0[i]] < 0) own[dof0[i]] = k;
+	}
+	free(dof0);
+	int e;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+	for (e = 0; e < nt; e++) {
+		int32_t *dof = (int32_t *)malloc(PR_NDMAX * sizeof(int32_t)), nd[ELEM_NMAX];
+		int ma, mp, any = 0, nvt = 0, vn[8];
+		pr_real_dofs(e, dof, &ma, &mp);
+		for (int i = 0; i < ma; i++) any |= (own[dof[i]] == e);
+		if (!any) {
+			free(dof);
+			continue;
+		}
+		const int nen = elem3d_nodes(e, nd);
+		double *M = (double *)calloc((size_t)ma * ma, sizeof(double));
+		double *B = (double *)calloc((size_t)ma * NB, sizeof(double));
+		double *v1 = (double *)malloc((size_t)nen * 8 * sizeof(double));
+		double *nv = (double *)malloc(ELEM_NMAX * sizeof(double));
+		double (*g)[3] = (double (*)[3])malloc(ELEM_NMAX * 3 * sizeof(double));
+		double (*wv)[3] = (double (*)[3])malloc(PR_NAMAX * 3 * sizeof(double));
+		double (*wc)[3] = (double (*)[3])malloc(PR_NAMAX * 3 * sizeof(double));
+		for (int a = 0; a < nen; a++) nvt = pr_vertex_fun(e, a, &v1[a * 8], vn);
+		const int nq = elem3d_nip(e);
+		for (int q = 0; q < nq; q++) {
+			double w, l[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+			if (pr_ip(e, q, nv, g, &w)) continue;		// 潰れた要素は組み立てが弾く
+			pr_basis_core(e, nv, g, wv, wc);
+			for (int a = 0; a < nen; a++) {
+				for (int c = 0; c < nvt; c++) l[c] += v1[(a * 8) + c] * nv[a];
+			}
+			for (int i = 0; i < ma; i++) {
+				const double *wi = wv[i];
+				double *mi = &M[(size_t)i * ma], *bi = &B[(size_t)i * NB];
+				for (int j = 0; j <= i; j++) mi[j] += w * dot3(wi, wv[j]);
+				for (int c = 0; c < nvt; c++) {
+					for (int d = 0; d < 3; d++) bi[(3 * c) + d] += w * l[c] * wi[d];
+				}
+			}
+		}
+		// Cholesky
+		for (int i = 0; i < ma; i++) {
+			double *mi = &M[(size_t)i * ma], *bi = &B[(size_t)i * NB];
+			for (int j = 0; j <= i; j++) {
+				const double *mj = &M[(size_t)j * ma];
+				double s = mi[j];
+				for (int k = 0; k < j; k++) s -= mi[k] * mj[k];
+				if (j < i) mi[j] = s / mj[j];
+				else mi[i] = ((s > 0) ? sqrt(s) : 1);
+			}
+			for (int k = 0; k < i; k++) {
+				const double *bk = &B[(size_t)k * NB];
+				for (int c = 0; c < NB; c++) bi[c] -= mi[k] * bk[c];
+			}
+			for (int c = 0; c < NB; c++) bi[c] /= mi[i];
+		}
+		double big = 0;
+		for (int i = ma - 1; i >= 0; i--) {
+			const double *mi = &M[(size_t)i * ma];
+			double *bi = &B[(size_t)i * NB];
+			for (int c = 0; c < NB; c++) {
+				bi[c] /= mi[i];
+				if (fabs(bi[c]) > big) big = fabs(bi[c]);
+			}
+			for (int k = 0; k < i; k++) {
+				double *bk = &B[(size_t)k * NB];
+				for (int c = 0; c < NB; c++) bk[c] -= mi[k] * bi[c];
+			}
+		}
+		for (int i = 0; i < ma; i++) {
+			const int64_t r = dof[i];
+			if (own[r] != e) continue;
+			int m = 0;
+			for (int c = 0; c < nvt; c++) {
+				const double *b = &B[((size_t)i * NB) + (3 * (size_t)c)];
+				if ((fabs(b[0]) + fabs(b[1]) + fabs(b[2])) <= (1e-9 * big)) continue;		// 厳密には 0
+				ci[(8 * r) + m] = nd[vn[c]];
+				for (int d = 0; d < 3; d++) h[(NB * r) + (3 * m) + d] = b[d];
+				m++;
+			}
+			cnt[r] = m;
+		}
+		free(dof); free(M); free(B); free(v1); free(nv); free(g); free(wv); free(wc);
+	}
+	hxmap_t map;
+	memset(&map, 0, sizeof(map));
+	map.na = na;
+	map.rp = (int64_t *)malloc(((size_t)na + 1) * sizeof(int64_t));
+	map.rp[0] = 0;
+	for (int i = 0; i < na; i++) map.rp[i + 1] = map.rp[i] + cnt[i];
+	map.ci = (int32_t *)malloc(((size_t)map.rp[na] + 1) * sizeof(int32_t));
+	map.h = (double *)malloc(((size_t)map.rp[na] + 1) * 3 * sizeof(double));
+	for (int64_t i = 0; i < na; i++) {
+		memcpy(&map.ci[map.rp[i]], &ci[8 * i], (size_t)cnt[i] * sizeof(int32_t));
+		memcpy(&map.h[3 * map.rp[i]], &h[NB * i], (size_t)cnt[i] * 3 * sizeof(double));
+	}
+	free(own); free(ci); free(h); free(cnt);
+	hx_register_high(omega, PR.n, &map);
+	PR.hx = 1;
+}
+
+
 // 組み立て : [S + jωT, TG; GᵀT, GᵀTG/(jω)] (節点の式を jω で割った複素対称形、1 次・2 次と同じ)
 static int pr_assemble(FILE *fp_log, const double *sigelem)
 {
+	pr_hx(PR.omega);
 	const int nt = PR.nt, nA = PR.nA, nP = PR.nP;
 	const double omega = PR.omega;
 	crs_zero(&PR.Kr);
@@ -3086,6 +3244,7 @@ static int pr_nonlin(int m)
 // skipnl = 1 : 非線形 (J-A / B-H) の材料の要素の S を入れない (固定点反復が積分点の H から足す)
 static int pr_assemble_tr(FILE *fp_log, double dt, int skipnl)
 {
+	pr_hx(1);
 	const int nt = PR.nt, nA = PR.nA, nP = PR.nP;
 	crs_zero(&PR.Kr);
 	crs_zero(&PR.Ki);

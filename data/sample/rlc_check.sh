@@ -830,10 +830,66 @@ awk '/^thermal =/ { print "thermal = 940"; next } /^frequency/ { print "frequenc
 res=$(awk '/converged in/ { it = $3 } END { printf "%s (%s outer iterations <= 31)", ((it != "") && (it + 0 <= 31)) ? "OK" : "NG", it }' "$WORK/ofe.log" 2> /dev/null || true)
 echo "  thermal_ac at 10 MHz, 940 A (warm start) : ${res:-NG (no log)}"
 case "$res" in OK*) ;; *) status=1 ;; esac
-# 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く。E は Hiptmair の節点の補助系で効く)
-for c in "bar_eddy 0" "bar_eddy 1 gauge" "bar_tet2 1" "nodal_test_p1 1" "edge_test 0" "box_tet 0" "thermal_ac 0"; do
+# 高次の辺要素 (2〜7 次) : 頂点の 1 次のベクトル場への写像 + 自由度のブロックの平滑化。写像・ブロックの誤りも回数にだけ出る
+#   (a) 2 次の四面体 (粗い棒と細かい棒)  (b) 種別ごと (四面体・六面体・角柱・混在) の写像
+#   (c) 空気層 (勾配の自由度の行が 0)  (d) 1 Hz (ブロックの勾配の方向がほぼ特異。対角を重くし忘れると収束しない)
+#   (e) 過渡解析・交流の発熱・1 次の六面体の J-A の経路  (f) 6 次 (対角の前処理では収束しない) が厳密解の R に合うこと
+mg_bar() {	# mg_bar <格子> <周波数> <上限> <階層の数>
+	cp "$SRC/$1.msh" "$WORK/"
+	b=bar_eddy; case "$1" in bar_air*) b=bar_air;; esac
+	sed "s/^mesh = .*/mesh = $1.msh/; s/^frequency = .*/frequency = $2/; s/^solver = .*/solver = 100000 20000 1e-10/" "$SRC/$b.ofe" > "$WORK/mgb.ofe"
+	mg_check "$1 (A, high order) at $2 Hz" "$WORK/mgb.ofe" "$3" "$4"
+	# 写像の恒等式 : u = ∇(x_j x_k) は頂点の 1 次の場なので、丸めを除いて S u = 0 と (ゲージの零空間から) T u = TG (x_j x_k)
+	# (写像の誤りは粗い格子では回数にほとんど出ない)
+	res=$(awk '/vertex map defect/ { d = $NF; n++ } END { printf "%s (%s)", ((n > 0) && (d + 0 <= 1e-11)) ? "OK" : "NG", d }' "$WORK/ofe.log" 2> /dev/null || true)
+	echo "    vertex map, gradients of quadratics are in the gauge null space : ${res:-NG (no log)}"
+	case "$res" in OK*) ;; *) status=1 ;; esac
+}
+mg_bar bar_tet2c 1e5 59 1
+mg_bar bar_tet2 1e5 80 1
+mg_bar bar_ho3 1e5 62 1
+mg_bar bar_hex3 1e5 30 1
+mg_bar bar_prismx3 1e5 54 1
+mg_bar bar_mix_tri3 1e5 64 1
+mg_bar bar_hex5c 1e5 42 1
+mg_bar bar_air_yw_p2 1e5 64 1
+mg_bar bar_air_ho3c 1e5 69 1
+mg_bar bar_ho3 1 59 1
+mg_bar bar_prismx3 1 48 1
+mg_bar bar_hex3 1e8 29 1
+for m in bar_tet2c bar_hex3; do
+	sed "s/^mesh = .*/mesh = $m.msh/" "$WORK/mga4.ofe" > "$WORK/mga7.ofe"
+	mg_check "$m (A, high order, transient)" "$WORK/mga7.ofe" 40 1 ofe_transient.csv
+done
+cp "$SRC/bar_prism.msh" "$WORK/"
+awk '/^frequency/ { next } /^solver =/ { print "solver = 100000 20000 1e-11"; next } /^mesh =/ { print "mesh = bar_prism.msh"; next }
+	/^analysis/ { print "voltage = 1e-4"; print "transient = 2e-5 5"; print "ja = 2 14700014700.0147 1e8 0 1e6 0.999999"; print "nlsolver = 50 1e-9 1" }
+	{ print }' "$SRC/bar_eddy.ofe" > "$WORK/mga10.ofe"
+mg_check "bar_prism (A, order-1 prisms with J-A, transient)" "$WORK/mga10.ofe" 32 - ofe_transient.csv
+cp "$SRC/bar_hex2.msh" "$WORK/"
+sed 's/^mesh = .*/mesh = bar_hex2.msh/' "$SRC/thermal_ac.ofe" > "$WORK/mga8.ofe"
+mg_check "bar_hex2 (A, high order, AC heating)" "$WORK/mga8.ofe" 9 -
+cp "$SRC/bar_hex6c.msh" "$WORK/"
+sed 's/^mesh = .*/mesh = bar_hex6c.msh/; s/^solver = .*/solver = 300 100 1e-8/; s/^analysis/multigrid = 1\nanalysis/' "$SRC/bar_eddy.ofe" > "$WORK/mga9.ofe"
+(cd "$WORK" && "$OFE" -n 2 mga9.ofe > /dev/null 2>&1) || true
+res=$(awk '/^  port1 / { it = $2; c = $4 } / R = / { for (i = 1; i < NF; i++) if ($i == "R") r = $(i + 2) }
+	END { e = r / 3.24859232e-04 - 1; if (e < 0) e = -e; ok = (c == "converged") && (it + 0 <= 62) && (r != "") && (e <= 1e-6)
+		printf "%s (%s iterations <= 62, R against the exact solution %.1e)", ok ? "OK" : "NG", it, e }' "$WORK/ofe.log" 2> /dev/null || true)
+echo "  bar_hex6c (A, order 6, iterative) : ${res:-NG (no log)}"
+case "$res" in OK*) ;; *) status=1 ;; esac
+# スレッド数に依らない (要素ごとの写像の担当、ブロック、べき乗法の和)
+sed 's/^mesh = .*/mesh = bar_ho3.msh/; s/^analysis/multigrid = 1\nanalysis/' "$SRC/bar_eddy.ofe" > "$WORK/mgt.ofe"
+for k in 1 4; do
+	(cd "$WORK" && "$OFE" -n $k mgt.ofe > /dev/null 2>&1 && awk '/^  port1 / { print $2, $4 }' ofe.log > mgt$k.txt) || true
+done
+if [ -s "$WORK/mgt1.txt" ] && cmp -s "$WORK/mgt1.txt" "$WORK/mgt4.txt"; then echo "  bar_ho3 : 1 and 4 threads take the same number of iterations : OK"
+else echo "  bar_ho3 : 1 and 4 threads take different numbers of iterations -> NG" >&2; status=1; fi
+# 効かない解析では警告が 1 件、効く解析では出ない (熱連成の A は熱の系で効く。1 次の E は Hiptmair の節点の補助系で効く)
+sed 's/^mesh = .*/mesh = bar_tet2c.msh/; s/^analysis = A/analysis = E/; /^frequency/d; /^solver/d' "$SRC/bar_eddy.ofe" > "$WORK/mg_e2.ofe"
+for c in "bar_eddy 0" "bar_eddy 1 gauge" "bar_tet2 0" "nodal_test_p1 1" "edge_test 0" "mg_e2 1" "box_tet 0" "thermal_ac 0"; do
 	set -- $c
 	src="$SRC/$1.ofe"
+	[ -f "$WORK/$1.ofe" ] && src="$WORK/$1.ofe"
 	[ -f "$src" ] || { sed "s/^mesh = .*/mesh = $1.msh/" "$SRC/bar_eddy.ofe" > "$WORK/mgy.ofe"; src="$WORK/mgy.ofe"; }
 	awk -v g="${3:-}" '/^analysis/ { print "multigrid = 1"; if (g != "") print "gauge = 1" } { print }' "$src" > "$WORK/mgx.ofe"
 	nw=$( (cd "$WORK" && "$OFE" -n 2 mgx.ofe 2>&1) | grep -c "warning : multigrid has no effect" || true)
@@ -845,9 +901,12 @@ done
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 sed 's/^analysis = /multigrid = 1\nmpisolve = 2\nanalysis = /' "$SRC/coax_tet.ofe" > "$WORK/mgp.ofe"
 if command -v mpirun > /dev/null 2>&1 && (cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null 2>&1); then
-	for c in coax_tet plate2d_ac plate_line_bh thermal_conv bar_air; do
+	for m in bar_tet2c bar_hex3; do sed "s/^mesh = .*/mesh = $m.msh/" "$SRC/bar_eddy.ofe" > "$WORK/mgp_$m.ofe"; done
+	for c in coax_tet plate2d_ac plate_line_bh thermal_conv bar_air mgp_bar_tet2c mgp_bar_hex3; do
+		src="$SRC/$c.ofe"
+		[ -f "$src" ] || src="$WORK/$c.ofe"
 		for k in 1 2; do
-			awk -v k=$k '/^analysis/ { print "multigrid = 1"; print "mpisolve = " k } { print }' "$SRC/$c.ofe" > "$WORK/mgp.ofe"
+			awk -v k=$k '/^analysis/ { print "multigrid = 1"; print "mpisolve = " k } { print }' "$src" > "$WORK/mgp.ofe"
 			rm -f "$WORK/ofe.out" "$WORK/mgp.out"
 			(cd "$WORK" && "$OFE" -n 1 mgp.ofe > /dev/null 2>&1 && mv ofe.out mgp.out) || true
 			(cd "$WORK" && mpirun -np 2 "$OFE" -n 1 mgp.ofe > /dev/null 2>&1) || true
