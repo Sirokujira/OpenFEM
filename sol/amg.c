@@ -34,6 +34,7 @@ amg.c
 #define AMG_BDEG 4			// 高次の辺要素のブロックの平滑化 : Chebyshev の次数、固有値の範囲、べき乗法の回数
 #define AMG_BRATIO 20.0
 #define AMG_BPOWER 20
+#define AMG_BSMALL 4			// 行数がこれ以下のブロックは small_mul で掛ける
 #define AMG_BREG 1e-2		// ブロックの対角に足す割合
 
 // 行列 (行数 n、列数は使う側が知っている)
@@ -657,9 +658,13 @@ static struct {
 	double *t;					// Q の作業配列
 	// 高次の要素の平滑化のブロック
 	int nblk;					// 0 なら対角で割る
-	int *bptr, *bmem;			// ブロック b の未知数は bmem[bptr[b] .. bptr[b + 1])
+	int *bptr;					// ブロック b の未知数は bmem[bptr[b] .. bptr[b + 1])
+	int32_t *bmem;
+	int64_t *bcp, *bvp;			// 行列 (F.A の代わり) : 列は bci[bcp[b] .. bcp[b + 1])、値は bv[bvp[b] ..] に列ごとに並べる
+	int32_t *bci;
+	double *bv, *bw;			// bw は積の作業配列
 	int64_t *boff;
-	double *binv;				// 対角ブロックの逆行列
+	double *binv;				// 対角ブロックの逆行列 (列ごと)
 	double blam;				// ブロックで割った行列の最大固有値
 } X;
 
@@ -729,6 +734,7 @@ static void hx_close(void)
 	csr_free(&X.Qt);
 	free(X.id); free(X.t);
 	free(X.bptr); free(X.bmem); free(X.boff); free(X.binv);
+	free(X.bcp); free(X.bvp); free(X.bci); free(X.bv); free(X.bw);
 	memset(&X, 0, sizeof(X));
 	hier_close(H_VEC);
 	hier_close(H_PSI);
@@ -871,37 +877,154 @@ static int cmp_hxrow(const void *a, const void *b)
 	return ((x->i < y->i) ? -1 : (x->i > y->i));
 }
 
+// 小さいブロック : 和をレジスタに置いたまま列を進める (m と nv を定数で呼んで展開させる)
+static inline void small_mul(int m, int nc, const double *a, const int32_t *ci, int nv, const double *x, double *s)
+{
+	double t[AMG_BSMALL * 2];
+	for (int k = 0; k < (m * nv); k++) t[k] = 0;
+	for (int j = 0; j < nc; j++) {
+		const double *aj = &a[(int64_t)j * m], *xj = &x[(int64_t)ci[j] * nv];
+		for (int c = 0; c < nv; c++) {
+			for (int i = 0; i < m; i++) t[(c * m) + i] += aj[i] * xj[c];
+		}
+	}
+	for (int k = 0; k < (m * nv); k++) s[k] = t[k];
+}
+
+// s = A x : m 行 nc 列の密な行列 (列ごとに並べる)。列 j は x の ci[j] 番目の未知数。s は成分ごとに m 個ずつ。
+// 列の順に足すので、行ごとに足すのと同じ答えで、行の向きに SIMD が効く
+static void dense_mul(int m, int nc, const double *a, const int32_t *ci, int nv, const double *x, double *s)
+{
+	if ((m <= AMG_BSMALL) && (nv <= 2)) {
+		switch ((m * 2) + nv) {
+			case 3:  small_mul(1, nc, a, ci, 1, x, s); return;
+			case 4:  small_mul(1, nc, a, ci, 2, x, s); return;
+			case 5:  small_mul(2, nc, a, ci, 1, x, s); return;
+			case 6:  small_mul(2, nc, a, ci, 2, x, s); return;
+			case 7:  small_mul(3, nc, a, ci, 1, x, s); return;
+			case 8:  small_mul(3, nc, a, ci, 2, x, s); return;
+			case 9:  small_mul(4, nc, a, ci, 1, x, s); return;
+			default: small_mul(4, nc, a, ci, 2, x, s); return;
+		}
+	}
+	for (int i = 0; i < (m * nv); i++) s[i] = 0;
+	for (int c = 0; c < nv; c++) {
+		double *sc = &s[c * m];
+		int j = 0;
+		for (; (j + 3) < nc; j += 4) {
+			const double *a0 = &a[(int64_t)j * m], *a1 = a0 + m, *a2 = a1 + m, *a3 = a2 + m;
+			const double x0 = x[((int64_t)ci[j] * nv) + c], x1 = x[((int64_t)ci[j + 1] * nv) + c];
+			const double x2 = x[((int64_t)ci[j + 2] * nv) + c], x3 = x[((int64_t)ci[j + 3] * nv) + c];
+			for (int i = 0; i < m; i++) sc[i] = sc[i] + (a0[i] * x0) + (a1[i] * x1) + (a2[i] * x2) + (a3[i] * x3);
+		}
+		for (; j < nc; j++) {
+			const double *a0 = &a[(int64_t)j * m];
+			const double x0 = x[((int64_t)ci[j] * nv) + c];
+			for (int i = 0; i < m; i++) sc[i] += a0[i] * x0;
+		}
+	}
+}
+
 // d = c1 d + c2 D⁻¹ r、x += d (D は対角ブロック)
 static void block_step(int nv, const double *r, double c1, double c2, double *d, double *x)
 {
-	const int nb = X.nblk;
+	const int nb = X.nblk, chunk = 1 + (nb / 256);
 	int b;
 #ifdef _OPENMP
-#pragma omp parallel for if (X.F.A.n > AMG_NPAR)
+#pragma omp parallel for schedule(dynamic, chunk) if (X.F.A.n > AMG_NPAR)
 #endif
 	for (b = 0; b < nb; b++) {
 		const int m = X.bptr[b + 1] - X.bptr[b];
-		const int *g = &X.bmem[X.bptr[b]];
-		const double *a = &X.binv[X.boff[b]];
+		const int32_t *g = &X.bmem[X.bptr[b]];
+		double *s = &X.bw[(int64_t)X.bptr[b] * nv];
+		dense_mul(m, m, &X.binv[X.boff[b]], g, nv, r, s);
 		for (int i = 0; i < m; i++) {
-			double s[AMG_NVMAX] = {0, 0, 0, 0, 0, 0};
-			for (int j = 0; j < m; j++) {
-				const double *rj = &r[(int64_t)g[j] * nv];
-				for (int c = 0; c < nv; c++) s[c] += a[((int64_t)i * m) + j] * rj[c];
-			}
 			const int64_t k = (int64_t)g[i] * nv;
 			for (int c = 0; c < nv; c++) {
-				d[k + c] = (c1 * d[k + c]) + (c2 * s[c]);
+				d[k + c] = (c1 * d[k + c]) + (c2 * s[(c * m) + i]);
 				x[k + c] += d[k + c];
 			}
 		}
 	}
 }
 
-// 平滑化のブロック : もとの行列 K で列の組が同じ行を集め、対角ブロックの逆行列を作る
-static void hx_blocks(const crs_t *K)
+// y = A x (高次の要素。ブロックの行は列の組が同じなので、列番号はブロックに 1 組だけ持つ)
+static void block_mul(int nv, const double *x, double *y)
 {
-	const csr_t *A = &X.F.A;
+	const int nb = X.nblk, chunk = 1 + (nb / 256);
+	int b;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, chunk) if (X.F.A.n > AMG_NPAR)
+#endif
+	for (b = 0; b < nb; b++) {
+		const int m = X.bptr[b + 1] - X.bptr[b];
+		const int32_t *g = &X.bmem[X.bptr[b]];
+		double *s = &X.bw[(int64_t)X.bptr[b] * nv];
+		dense_mul(m, (int)(X.bcp[b + 1] - X.bcp[b]), &X.bv[X.bvp[b]], &X.bci[X.bcp[b]], nv, x, s);
+		for (int i = 0; i < m; i++) {
+			for (int c = 0; c < nv; c++) y[((int64_t)g[i] * nv) + c] = s[(c * m) + i];
+		}
+	}
+}
+
+// r = b - A x (辺と節点を合わせた系)
+static void hx_resid(void)
+{
+	if (X.nblk == 0) {
+		level_resid(&X.F, X.nv);
+		return;
+	}
+	amg_level_t *L = &X.F;
+	const int n = L->A.n * X.nv;
+	int i;
+	block_mul(X.nv, L->x, L->w);
+#ifdef _OPENMP
+#pragma omp parallel for if (n > AMG_NPAR)
+#endif
+	for (i = 0; i < n; i++) L->r[i] = L->b[i] - L->w[i];
+}
+
+typedef struct {
+	int first, k;				// ブロックの最初の未知数と、その位置
+} hxblk_t;
+
+static int cmp_hxblk(const void *a, const void *b)
+{
+	const hxblk_t *x = (const hxblk_t *)a, *y = (const hxblk_t *)b;
+	return ((x->first > y->first) - (x->first < y->first));
+}
+
+// ブロックの未知数の対角ブロックの逆行列 (dense_factor の三角行列 f から、右辺 m 個をまとめて解く)。u は m x m
+static void dense_inverse(int m, const double *f, double *u)
+{
+	for (int i = 0; i < (m * m); i++) u[i] = 0;
+	for (int i = 0; i < m; i++) {
+		double *ui = &u[(size_t)i * m];
+		ui[i] = 1;
+		for (int j = 0; j < i; j++) {
+			const double l = f[((size_t)i * m) + j], *uj = &u[(size_t)j * m];
+			for (int c = 0; c <= j; c++) ui[c] -= l * uj[c];
+		}
+	}
+	for (int i = 0; i < m; i++) {
+		const double d = f[((size_t)i * m) + i];
+		for (int c = 0; c <= i; c++) u[((size_t)i * m) + c] = ((d > 0) ? (u[((size_t)i * m) + c] / d) : 0);
+	}
+	for (int i = m - 1; i >= 0; i--) {
+		const double *ui = &u[(size_t)i * m];
+		for (int j = 0; j < i; j++) {
+			const double l = f[((size_t)i * m) + j];
+			double *uj = &u[(size_t)j * m];
+			for (int c = 0; c < m; c++) uj[c] -= l * ui[c];
+		}
+	}
+}
+
+// 平滑化のブロック : もとの行列 K で列の組が同じ行を集め、対角ブロックの逆行列を作る
+// no[i] は K の未知数 i の番号 (-1 は固定)
+static void hx_blocks(const crs_t *K, const int32_t *no)
+{
+	csr_t *A = &X.F.A;
 	const int n = A->n;
 	int i, b;
 	hxrow_t *w = (hxrow_t *)malloc(((size_t)n + 1) * sizeof(hxrow_t));
@@ -919,14 +1042,22 @@ static void hx_blocks(const crs_t *K)
 	}
 	qsort(w, (size_t)n, sizeof(hxrow_t), cmp_hxrow);
 	X.bptr = (int *)malloc(((size_t)n + 1) * sizeof(int));
-	X.bmem = (int *)malloc(((size_t)n + 1) * sizeof(int));
+	X.bmem = (int32_t *)malloc(((size_t)n + 1) * sizeof(int32_t));
 	X.boff = (int64_t *)malloc(((size_t)n + 1) * sizeof(int64_t));
-	int nb = 0;
+	// 指紋の順は場所と無関係なので、最初の未知数の順に並べ直す (積のときにキャッシュに乗る)
+	hxblk_t *o = (hxblk_t *)malloc(((size_t)n + 1) * sizeof(hxblk_t));
+	int nb = 0, nm = 0;
 	for (int k = 0; k < n; k++) {
-		if ((k == 0) || (w[k].h != w[k - 1].h)) X.bptr[nb++] = k;
-		X.bmem[k] = w[k].i;
+		if ((k > 0) && (w[k].h == w[k - 1].h)) continue;
+		o[nb].first = w[k].i;
+		o[nb++].k = k;
 	}
-	free(w);
+	qsort(o, (size_t)nb, sizeof(hxblk_t), cmp_hxblk);
+	for (int k = 0; k < nb; k++) {
+		X.bptr[k] = nm;
+		for (int p = o[k].k; (p < n) && (w[p].h == w[o[k].k].h); p++) X.bmem[nm++] = w[p].i;
+	}
+	free(w); free(o);
 	X.bptr[nb] = n;
 	X.nblk = nb;
 	int64_t t = 0;
@@ -936,12 +1067,45 @@ static void hx_blocks(const crs_t *K)
 		t += m * m;
 	}
 	X.binv = (double *)malloc(((size_t)t + 1) * sizeof(double));
+	// 列の組 : もとの行列の行から、固定した未知数と、ブロックのどの行でも 0 の列を除く
+	X.bcp = (int64_t *)malloc(((size_t)nb + 1) * sizeof(int64_t));
+	X.bvp = (int64_t *)malloc(((size_t)nb + 1) * sizeof(int64_t));
+	int32_t *mark = (int32_t *)malloc(((size_t)n + 1) * sizeof(int32_t));
+	for (int k = 0; k < n; k++) mark[k] = -1;
+	for (int pass = 0; pass < 2; pass++) {
+		int64_t nc = 0, nz = 0;
+		for (int k = 0; k < nb; k++) {
+			X.bcp[k] = nc;
+			X.bvp[k] = nz;
+			const int id = k + (pass * nb);
+			for (int q = X.bptr[k]; q < X.bptr[k + 1]; q++) {
+				for (int64_t p = A->rp[X.bmem[q]]; p < A->rp[X.bmem[q] + 1]; p++) mark[A->ci[p]] = id;
+			}
+			const int i0 = X.id[X.bmem[X.bptr[k]]];
+			for (int64_t p = K->rowptr[i0]; p < K->rowptr[i0 + 1]; p++) {
+				const int c = no[K->col[p]];
+				if ((c < 0) || (mark[c] != id)) continue;
+				if (pass) X.bci[nc] = c;
+				nc++;
+			}
+			nz += (nc - X.bcp[k]) * (X.bptr[k + 1] - X.bptr[k]);
+		}
+		X.bcp[nb] = nc;
+		X.bvp[nb] = nz;
+		if (pass == 0) {
+			X.bci = (int32_t *)malloc(((size_t)nc + 1) * sizeof(int32_t));
+			X.bv = (double *)calloc((size_t)nz + 1, sizeof(double));
+		}
+	}
+	free(mark);
+	X.bw = (double *)malloc(((size_t)n + 1) * (size_t)X.nv * sizeof(double));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
 	for (b = 0; b < nb; b++) {
 		const int m = X.bptr[b + 1] - X.bptr[b];
-		const int *g = &X.bmem[X.bptr[b]];
+		const int32_t *g = &X.bmem[X.bptr[b]], *ci = &X.bci[X.bcp[b]];
+		double *v = &X.bv[X.bvp[b]];
 		csr_t B;
 		B.n = m;
 		B.rp = (int64_t *)malloc(((size_t)m + 1) * sizeof(int64_t));
@@ -952,6 +1116,10 @@ static void hx_blocks(const crs_t *K)
 		for (int k = 0; k < m; k++) {
 			// 列もブロックの未知数も昇順
 			int j = 0;
+			for (int64_t p = A->rp[g[k]], c = 0; p < A->rp[g[k] + 1]; p++, c++) {
+				while (ci[c] != A->ci[p]) c++;
+				v[(c * m) + k] = A->v[p];
+			}
 			for (int64_t p = A->rp[g[k]]; p < A->rp[g[k] + 1]; p++) {
 				while ((j < m) && (g[j] < A->ci[p])) j++;
 				if (j == m) break;
@@ -962,22 +1130,23 @@ static void hx_blocks(const crs_t *K)
 			B.rp[k + 1] = q;
 		}
 		double *f = dense_factor(&B);
-		double *u = (double *)calloc((size_t)m * 2, sizeof(double));
+		double *u = (double *)malloc((size_t)m * m * sizeof(double));
+		dense_inverse(m, f, u);
 		for (int k = 0; k < m; k++) {
-			u[k] = 1;
-			dense_solve(m, f, 1, u, &u[m]);
-			u[k] = 0;
-			for (int j = 0; j < m; j++) X.binv[X.boff[b] + ((int64_t)j * m) + k] = u[m + j];
+			for (int j = 0; j < m; j++) X.binv[X.boff[b] + ((int64_t)k * m) + j] = u[((size_t)j * m) + k];
 		}
 		free(f); free(u);
 		csr_free(&B);
 	}
+	// ここから先は行列をブロックの形だけで使う
+	free(A->ci); free(A->v); free(A->rp);
+	A->ci = NULL; A->v = NULL; A->rp = NULL;
 	// 最大固有値はべき乗法で (和は直列に取るのでスレッド数に依らない)。Chebyshev の多項式は上界の 1.05 倍まで正なので、
 	// 1 割の余裕と合わせて 15% 低く見積もっても前処理は正定値
 	double *x = X.F.x, *z = X.F.b, *y = X.F.w, *d = X.F.d, lam = 1;
 	for (int k = 0; k < n; k++) x[k] = 1 + (0.5 * sin(1.7 * k));
 	for (int it = 0; it < AMG_BPOWER; it++) {
-		csr_mul(A, 1, x, y);
+		block_mul(1, x, y);
 		for (int k = 0; k < n; k++) z[k] = d[k] = 0;
 		block_step(1, y, 0, 1, d, z);
 		double s0 = 0, s1 = 0;
@@ -1008,7 +1177,7 @@ static void hx_smooth_blocks(void)
 	for (i = 0; i < n; i++) L->d[i] = 0;
 	block_step(nv, L->r, 0, 1 / th, L->d, L->x);
 	for (int q = 1; q < AMG_BDEG; q++) {
-		csr_mul(&L->A, nv, L->d, L->w);
+		block_mul(nv, L->d, L->w);
 #ifdef _OPENMP
 #pragma omp parallel for if (n > AMG_NPAR)
 #endif
@@ -1135,7 +1304,7 @@ static int hx_build(const crs_t *K, const crs_t *M, double omega, const unsigned
 		csr_block(A, X.nef, n, &B);
 		hx_scalar_space(&B, no);
 		csr_free(&B);
-		if (HxHigh) hx_blocks(K);
+		if (HxHigh) hx_blocks(K, no);
 		bad = (hier_build(H_VEC, 3 * X.nv, NULL, label) || hier_build(H_PSI, X.nv, NULL, label));
 	}
 	free(no);
@@ -1150,7 +1319,7 @@ static int hx_build(const crs_t *K, const crs_t *M, double omega, const unsigned
 	if (fp_log != NULL) {
 		fprintf(fp_log, "  %-10s multigrid : %d unknowns (A-phi), auxiliary nodal systems %d x 3 (%d levels) and %d (%d levels)",
 			label, n, H_VEC->L[0].A.n, H_VEC->nlev, H_PSI->L[0].A.n, H_PSI->nlev);
-		if (X.nblk > 0) fprintf(fp_log, ", %d smoothing blocks", X.nblk);
+		if (X.nblk > 0) fprintf(fp_log, ", %d smoothing blocks (%.1f values per column index)", X.nblk, (double)X.bvp[X.nblk] / ((double)X.bcp[X.nblk] + 1e-300));
 		if (HxHigh && (M != NULL)) fprintf(fp_log, ", vertex map defect %.1e", hx_map_defect(K, M, omega));
 		fprintf(fp_log, "\n");
 		fflush(fp_log);
@@ -1233,10 +1402,10 @@ static void hx_cycle(void)
 		X.F.r[i] = X.F.b[i];
 	}
 	hx_aux();
-	level_resid(&X.F, X.nv);
+	hx_resid();
 	if (X.nblk > 0) hx_smooth_blocks();
 	else chebyshev(&X.F, X.nv, X.F.x, X.F.r);
-	level_resid(&X.F, X.nv);
+	hx_resid();
 	hx_aux();
 }
 

@@ -570,6 +570,65 @@ static void p2_hx(double omega)
 }
 
 
+// 要素 e0 から P2_NBUF 個の行列を並列に作る。1 つの要素の中の足す順は変わらず、足し込みは呼び出し側が要素の順に直列で
+// 行うので、答えはスレッド数にも、まとめる数にも依らない (ビット単位で同じ)
+#define P2_NBUF 64
+
+typedef struct {
+	double se[20][20], te[20][20], ce[20][10], pe[10][10];		// ∫(∇×W)ᵀν(∇×W)、∫σ W·W、∫σ W·∇N、∫σ ∇N·∇N
+	int bad;
+} p2_ebuf_t;
+
+static void p2_element(int e, double sig, p2_ebuf_t *E)
+{
+	const int m = elem3d_mat(e), nq = elem3d_nip(e);
+	double nu[6];
+	material_coef_pub(m, 3, nu);
+	const int nlm = ((P2.nuq != NULL) && (Material[m].nbh[0] > 0));
+	memset(E, 0, sizeof(p2_ebuf_t));
+	for (int q = 0; q < nq; q++) {
+		double wv[20][3], wc[20][3], pn[10], pg[10][3], w;
+		if (p2_basis(e, q, wv, wc, pn, pg, &w)) {
+			E->bad = 1;
+			return;
+		}
+		if (nlm) bh_eff_nu6(P2.nax, &P2.nuq[(((int64_t)e * P2.nq) + q) * P2.nax], nu);
+		double nc[20][3];
+		for (int k = 0; k < 20; k++) nu_mul(nu, wc[k], nc[k]);
+		for (int k = 0; k < 20; k++) {
+			for (int l = 0; l < 20; l++) {
+				E->se[k][l] += w * dot3(nc[k], wc[l]);
+				E->te[k][l] += w * sig * dot3(wv[k], wv[l]);
+			}
+			for (int a = 0; a < 10; a++) E->ce[k][a] += w * sig * dot3(wv[k], pg[a]);
+		}
+		for (int a = 0; a < 10; a++) {
+			for (int b = 0; b < 10; b++) E->pe[a][b] += w * sig * dot3(pg[a], pg[b]);
+		}
+	}
+}
+
+static int p2_elements(int e0, int nt, const double *sigelem, p2_ebuf_t *E)
+{
+	const int nb = ((e0 + P2_NBUF) < nt) ? P2_NBUF : (nt - e0);
+	int i, bad = 0;
+	if (e0 == 0) {
+		// 積分点の表は最初に使うときに作られるので、並列に入る前に 1 度呼んでおく
+		double nv[ELEM_NMAX], g[ELEM_NMAX][3], w;
+		(void)elem3d_ip(0, 0, nv, g, &w);
+	}
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+	for (i = 0; i < nb; i++) {
+		const int e = e0 + i;
+		p2_element(e, ((sigelem != NULL) ? sigelem[e] : Material[elem3d_mat(e)].sigma), &E[i]);		// 熱連成なら σ(T)
+	}
+	for (i = 0; i < nb; i++) bad |= E[i].bad;
+	return bad;
+}
+
+
 // 組み立て : [S + jωT, TG; GᵀT, GᵀTG/(jω)] (節点の式を jω で割った複素対称形、1 次と同じ)。
 // sigelem が NULL でなければ要素の σ (熱連成の σ(T))
 static int p2_assemble(FILE *fp_log, const double *sigelem)
@@ -579,39 +638,18 @@ static int p2_assemble(FILE *fp_log, const double *sigelem)
 	const double omega = P2.omega;
 	crs_zero(&P2.Kr);
 	crs_zero(&P2.Ki);
+	p2_ebuf_t *E = (p2_ebuf_t *)malloc(P2_NBUF * sizeof(p2_ebuf_t));
 	int bad = 0;
 	for (int e = 0; e < nt; e++) {
-		const int m = elem3d_mat(e);
-		double nu[6];
-		material_coef_pub(m, 3, nu);
-		const double sig = ((sigelem != NULL) ? sigelem[e] : Material[m].sigma);
+		if ((e % P2_NBUF) == 0) {
+			bad = p2_elements(e, nt, sigelem, E);
+			if (bad) break;
+		}
 		int32_t dof[P2_NDOF];
 		double sgn[P2_NDOF];
 		p2_dofs(e, P2.fe, ne, nf, nn, dof, sgn);
-		double se[20][20], te[20][20], ce[20][10], pe[10][10];
-		memset(se, 0, sizeof(se)); memset(te, 0, sizeof(te));
-		memset(ce, 0, sizeof(ce)); memset(pe, 0, sizeof(pe));
-		const int nq = elem3d_nip(e);
-		const int nlm = ((P2.nuq != NULL) && (Material[m].nbh[0] > 0));
-		for (int q = 0; q < nq; q++) {
-			double wv[20][3], wc[20][3], pn[10], pg[10][3], w;
-			if (p2_basis(e, q, wv, wc, pn, pg, &w)) { bad = 1; break; }
-			if (nlm) {
-				bh_eff_nu6(P2.nax, &P2.nuq[(((int64_t)e * P2.nq) + q) * P2.nax], nu);
-			}
-			double nc[20][3];
-			for (int k = 0; k < 20; k++) nu_mul(nu, wc[k], nc[k]);
-			for (int k = 0; k < 20; k++) {
-				for (int l = 0; l < 20; l++) {
-					se[k][l] += w * dot3(nc[k], wc[l]);
-					te[k][l] += w * sig * dot3(wv[k], wv[l]);
-				}
-				for (int a = 0; a < 10; a++) ce[k][a] += w * sig * dot3(wv[k], pg[a]);
-			}
-			for (int a = 0; a < 10; a++) {
-				for (int b = 0; b < 10; b++) pe[a][b] += w * sig * dot3(pg[a], pg[b]);
-			}
-		}
+		double (*se)[20] = E[e % P2_NBUF].se, (*te)[20] = E[e % P2_NBUF].te;
+		double (*ce)[10] = E[e % P2_NBUF].ce, (*pe)[10] = E[e % P2_NBUF].pe;
 		for (int k = 0; k < 20; k++) {
 			for (int l = 0; l < 20; l++) {
 				// 行列を分散したとき (mpisolve = 2) は他の rank の行が空で -1 になるので飛ばす
@@ -636,6 +674,7 @@ static int p2_assemble(FILE *fp_log, const double *sigelem)
 			}
 		}
 	}
+	free(E);
 	if (bad) {
 		fprintf(fp_log, "*** the second-order A-phi solver : a degenerate element\n");
 		return 1;
@@ -936,37 +975,19 @@ static int p2_assemble_tr(FILE *fp_log, double dt, int skipnl)
 	const int ne = P2.ne, nf = P2.nf, nn = P2.nn, nt = NTet;
 	crs_zero(&P2.Kr);
 	crs_zero(&P2.Ki);
+	p2_ebuf_t *E = (p2_ebuf_t *)malloc(P2_NBUF * sizeof(p2_ebuf_t));
 	for (int e = 0; e < nt; e++) {
+		if (((e % P2_NBUF) == 0) && p2_elements(e, nt, NULL, E)) {
+			fprintf(fp_log, "*** the second-order A-phi solver : a degenerate element\n");
+			free(E);
+			return 1;
+		}
 		const int m = elem3d_mat(e);
-		double nu[6];
-		material_coef_pub(m, 3, nu);
-		const double sig = Material[m].sigma;
 		int32_t dof[P2_NDOF];
 		double sgn[P2_NDOF];
 		p2_dofs(e, P2.fe, ne, nf, nn, dof, sgn);
-		double se[20][20], te[20][20], ce[20][10], pe[10][10];
-		memset(se, 0, sizeof(se)); memset(te, 0, sizeof(te));
-		memset(ce, 0, sizeof(ce)); memset(pe, 0, sizeof(pe));
-		const int nq = elem3d_nip(e);
-		for (int q = 0; q < nq; q++) {
-			double wv[20][3], wc[20][3], pn[10], pg[10][3], w;
-			if (p2_basis(e, q, wv, wc, pn, pg, &w)) {
-				fprintf(fp_log, "*** the second-order A-phi solver : a degenerate element\n");
-				return 1;
-			}
-			double nc[20][3];
-			for (int k = 0; k < 20; k++) nu_mul(nu, wc[k], nc[k]);
-			for (int k = 0; k < 20; k++) {
-				for (int l = 0; l < 20; l++) {
-					se[k][l] += w * dot3(nc[k], wc[l]);
-					te[k][l] += w * sig * dot3(wv[k], wv[l]);
-				}
-				for (int a = 0; a < 10; a++) ce[k][a] += w * sig * dot3(wv[k], pg[a]);
-			}
-			for (int a = 0; a < 10; a++) {
-				for (int b = 0; b < 10; b++) pe[a][b] += w * sig * dot3(pg[a], pg[b]);
-			}
-		}
+		double (*se)[20] = E[e % P2_NBUF].se, (*te)[20] = E[e % P2_NBUF].te;
+		double (*ce)[10] = E[e % P2_NBUF].ce, (*pe)[10] = E[e % P2_NBUF].pe;
 		for (int k = 0; k < 20; k++) {
 			for (int l = 0; l < 20; l++) {
 				const int64_t p = p2_find(&P2.Kr, dof[k], dof[l]);
@@ -998,6 +1019,7 @@ static int p2_assemble_tr(FILE *fp_log, double dt, int skipnl)
 			}
 		}
 	}
+	free(E);
 	return 0;
 }
 
